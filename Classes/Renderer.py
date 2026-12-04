@@ -28,7 +28,7 @@ COLORS = [
 
 STROKE = 5.0
 BEVEL_PX = 12.0
-OFFSET_STEP_FACTOR = 1.3  # perpendicular spacing between shared tracks, as multiple of STROKE
+OFFSET_STEP_FACTOR = 2.2  # perpendicular spacing between shared tracks, as multiple of STROKE
 STATION_R = 5.0
 STATION_STROKE_W = 2.0
 STATION_EDGE_PAD = 2.0  # extra gap between line end and station circle edge
@@ -117,15 +117,27 @@ class Renderer:
         steps = []
         for i in range(len(pts) - 1):
             a, b = pts[i], pts[i + 1]
-            d = self._unit(a, b)
-            key = tuple(sorted(((a.x, a.y), (b.x, b.y))))
-            offset = self._compute_offset(key, line_index, shared_map)
-            steps.append({
-                "start": Point(a.x, a.y),
-                "end": Point(b.x, b.y),
-                "dir": d,
-                "offset": offset,
-            })
+            # Split multi-cell steps into unit segments so each unit
+            # segment gets its own offset from the shared map.
+            dx = b.x - a.x
+            dy = b.y - a.y
+            dist = abs(dx) + abs(dy)  # Manhattan distance (axis-aligned)
+            if dist == 0:
+                continue
+            ux = dx / dist
+            uy = dy / dist
+            for j in range(dist):
+                p1 = Point(a.x + ux * j, a.y + uy * j)
+                p2 = Point(a.x + ux * (j + 1), a.y + uy * (j + 1))
+                d = self._unit(p1, p2)
+                key = tuple(sorted(((p1.x, p1.y), (p2.x, p2.y))))
+                offset = self._compute_offset(key, line_index, shared_map)
+                steps.append({
+                    "start": Point(p1.x, p1.y),
+                    "end": Point(p2.x, p2.y),
+                    "dir": d,
+                    "offset": offset,
+                })
 
         runs: list[dict] = []
         for step in steps:
@@ -214,7 +226,9 @@ class Renderer:
         # outgoing trim point
         p_out = (c_px[0] + d_out[0] * r + perp_out[0] * o_out, c_px[1] + d_out[1] * r + perp_out[1] * o_out)
 
-        # control point: corner shifted by average offset along average perpendicular
+        # control point: shift the corner by the average offset along the
+        # angle bisector of the two perpendiculars. This produces a smooth arc
+        # that respects both the incoming and outgoing offsets.
         perp_avg = (perp_in[0] + perp_out[0], perp_in[1] + perp_out[1])
         mag = math.sqrt(perp_avg[0] ** 2 + perp_avg[1] ** 2)
         if mag == 0:
