@@ -26,12 +26,9 @@ COLORS = [
     "#858588", # dark grey
 ]
 
-BACKGROUND = "#f7f5f0"
-GRID_DOT = "#d8d5ce"
 STROKE = 5.0
-STROKE_HALO = 9.0
 BEVEL_PX = 12.0
-OFFSET_STEP_FACTOR = 1.45  # perpendicular spacing between shared tracks, as multiple of STROKE
+OFFSET_STEP_FACTOR = 1.3  # perpendicular spacing between shared tracks, as multiple of STROKE
 
 class Renderer:
     def __init__(self, GRID_SIZE: tuple[int, int], CELL_SIZE: int) -> None:
@@ -39,7 +36,7 @@ class Renderer:
 
         self.GRID_SIZE: tuple[int, int] = GRID_SIZE
         self.CELL_SIZE: int = CELL_SIZE
-        self.PADDING: int = 40
+        self.PADDING: int = 10
         self.cell_px: float = CELL_SIZE / 2.0
 
     # ---------- helpers ----------
@@ -110,11 +107,7 @@ class Renderer:
         return (idx - (n - 1) / 2.0) * step
 
     def _line_runs(self, pts: list[Point], line_index: int, shared_map: dict) -> list[dict]:
-        """Group polyline into runs of constant direction and offset.
-
-        Each run: {start, end, dir, offset, perp, has_start_corner, has_end_corner}
-        Points are in grid coords; conversion to px happens at draw time.
-        """
+        """Group polyline into runs of constant direction and offset."""
         if len(pts) < 2:
             return []
 
@@ -170,20 +163,7 @@ class Renderer:
 
     # ---------- drawing ----------
 
-    def _draw_background(self, dwg: svgwrite.Drawing, width: float, height: float):
-        dwg.add(dwg.rect(insert=(0, 0), size=(width, height), fill=BACKGROUND))
-        # subtle dot grid
-        spacing = self.cell_px
-        r = 1.1
-        x = self.PADDING
-        while x < width:
-            y = self.PADDING
-            while y < height:
-                dwg.add(dwg.circle(center=(x, y), r=r, fill=GRID_DOT))
-                y += spacing
-            x += spacing
-
-    def _draw_run_path(self, dwg: svgwrite.Drawing, start_px: tuple, end_px: tuple, color: str, width: float, opacity: float = 1.0):
+    def _draw_run_path(self, dwg: svgwrite.Drawing, start_px: tuple, end_px: tuple, color: str, width: float):
         if start_px == end_px:
             return
         dwg.add(dwg.line(
@@ -191,9 +171,6 @@ class Renderer:
             end=end_px,
             stroke=color,
             stroke_width=width,
-            stroke_linecap="round",
-            stroke_linejoin="round",
-            opacity=opacity,
         ))
 
     def _draw_bevel(self, dwg: svgwrite.Drawing, corner: dict, color: str):
@@ -230,8 +207,6 @@ class Renderer:
             fill="none",
             stroke=color,
             stroke_width=STROKE,
-            stroke_linecap="round",
-            stroke_linejoin="round",
         ))
 
     def _draw_line_path(self, dwg: svgwrite.Drawing, line: Line, line_index: int, shared_map: dict):
@@ -244,78 +219,46 @@ class Renderer:
         if not runs:
             return
 
-        # Draw halo (soft shadow) then main stroke, for depth
-        for pass_ in ("halo", "main"):
-            if pass_ == "halo":
-                stroke_w = STROKE_HALO
-                opacity = 0.16
-                stroke_color = "#1a1a1a"
+        # Draw bevels first (so they sit under the run endpoints)
+        for i in range(1, len(runs)):
+            corner = self._corner_info(runs, i)
+            self._draw_bevel(dwg, corner, color)
+
+        # Draw runs
+        for i, run in enumerate(runs):
+            dir_ = run["dir"]
+            perp = self._perp(dir_)
+            offset = run["offset"]
+
+            start_px = self._get_cell_pos(run["start"].x, run["start"].y)
+            end_px = self._get_cell_pos(run["end"].x, run["end"].y)
+
+            # Trim at start corner
+            if run["has_start_corner"]:
+                start_px = (start_px[0] + dir_[0] * BEVEL_PX + perp[0] * offset,
+                            start_px[1] + dir_[1] * BEVEL_PX + perp[1] * offset)
             else:
-                stroke_w = STROKE
-                opacity = 1.0
-                stroke_color = color
+                start_px = (start_px[0] + perp[0] * offset, start_px[1] + perp[1] * offset)
 
-            # Draw bevels first (so they sit under the run endpoints)
-            for i in range(1, len(runs)):
-                corner = self._corner_info(runs, i)
-                # halo pass: skip bevel for simplicity (runs cover corners); main pass draws bevel
-                if pass_ == "main":
-                    self._draw_bevel(dwg, corner, stroke_color)
+            # Trim at end corner
+            if run["has_end_corner"]:
+                end_px = (end_px[0] - dir_[0] * BEVEL_PX + perp[0] * offset,
+                          end_px[1] - dir_[1] * BEVEL_PX + perp[1] * offset)
+            else:
+                end_px = (end_px[0] + perp[0] * offset, end_px[1] + perp[1] * offset)
 
-            # Draw runs
-            for i, run in enumerate(runs):
-                dir_ = run["dir"]
-                perp = self._perp(dir_)
-                offset = run["offset"]
+            self._draw_run_path(dwg, start_px, end_px, color, STROKE)
 
-                start_px = self._get_cell_pos(run["start"].x, run["start"].y)
-                end_px = self._get_cell_pos(run["end"].x, run["end"].y)
-
-                # Trim at start corner
-                if run["has_start_corner"]:
-                    start_px = (start_px[0] + dir_[0] * BEVEL_PX + perp[0] * offset,
-                                start_px[1] + dir_[1] * BEVEL_PX + perp[1] * offset)
-                else:
-                    start_px = (start_px[0] + perp[0] * offset, start_px[1] + perp[1] * offset)
-
-                # Trim at end corner
-                if run["has_end_corner"]:
-                    end_px = (end_px[0] - dir_[0] * BEVEL_PX + perp[0] * offset,
-                              end_px[1] - dir_[1] * BEVEL_PX + perp[1] * offset)
-                else:
-                    end_px = (end_px[0] + perp[0] * offset, end_px[1] + perp[1] * offset)
-
-                self._draw_run_path(dwg, start_px, end_px, stroke_color, stroke_w, opacity)
-
-    def _draw_station(self, dwg: svgwrite.Drawing, pos: tuple[float, float], line_indices: list[int], color_override: str = None):
-        """Draw a station. If it belongs to multiple lines, draw an interchange ring."""
-        if len(line_indices) <= 1:
-            color = color_override or self._get_color(line_indices[0] if line_indices else 0)
-            # outer white ring
-            dwg.add(dwg.circle(center=pos, r=6.5, fill="white", stroke="#2b2b2b", stroke_width=2.2))
-            # colored inner dot
-            dwg.add(dwg.circle(center=pos, r=2.6, fill=color))
-            return
-
-        # interchange station: white ring with colored segments
-        n = len(line_indices)
-        dwg.add(dwg.circle(center=pos, r=11, fill="white", stroke="#2b2b2b", stroke_width=2.4))
-        # colored arcs around the rim
-        for i, li in enumerate(line_indices):
-            angle_start = (2 * math.pi * i) / n
-            angle_end = (2 * math.pi * (i + 1)) / n
-            # leave a small gap between arcs
-            gap = 0.10
-            a0 = angle_start + gap
-            a1 = angle_end - gap
-            r_in = 7.2
-            x0 = pos[0] + r_in * math.cos(a0)
-            y0 = pos[1] + r_in * math.sin(a0)
-            x1 = pos[0] + r_in * math.cos(a1)
-            y1 = pos[1] + r_in * math.sin(a1)
-            large_arc = 1 if (a1 - a0) > math.pi else 0
-            d_str = f"M {x0},{y0} A {r_in},{r_in} 0 {large_arc},1 {x1},{y1}"
-            dwg.add(dwg.path(d=d_str, fill="none", stroke=self._get_color(li), stroke_width=3.6, stroke_linecap="butt"))
+    def _draw_station(self, dwg: svgwrite.Drawing, pos: tuple[float, float]):
+        dwg.add(
+            dwg.circle(
+                center=pos,
+                r=5,
+                fill="white",
+                stroke="black",
+                stroke_width=2,
+            )
+        )
 
     def draw_metro(self, lines: list[Line], filename: str = "graph.svg"):
         width = self.GRID_SIZE[0] * self.cell_px + 2 * self.PADDING
@@ -328,9 +271,6 @@ class Renderer:
             viewBox=f"0 0 {width} {height}",
         )
 
-        # Background + grid
-        self._draw_background(dwg, width, height)
-
         # Build shared-track map once
         shared_map = self._build_shared_map(lines)
 
@@ -338,19 +278,16 @@ class Renderer:
         for i, line in enumerate(lines):
             self._draw_line_path(dwg, line, i, shared_map)
 
-        # Collect stations: location key -> set of line indices
-        station_lines: dict = {}
+        # Collect stations: location key -> Vertex
         station_vertex: dict = {}
-        for i, line in enumerate(lines):
+        for line in lines:
             for v in line.stations:
                 key = (v.location.x, v.location.y)
-                station_lines.setdefault(key, set()).add(i)
                 station_vertex[key] = v
 
         # Draw stations on top
-        for key, line_indices in station_lines.items():
-            v = station_vertex[key]
+        for key, v in station_vertex.items():
             pos = self._get_cell_pos(v.location.x, v.location.y)
-            self._draw_station(dwg, pos, sorted(line_indices))
+            self._draw_station(dwg, pos)
 
         dwg.save()
