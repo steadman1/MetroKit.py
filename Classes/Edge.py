@@ -44,3 +44,30 @@ class Edge:
     
     def get_angle_rad(self) -> float:
         return atan2(self.end.y - self.start.y, self.end.x - self.start.x)
+    def get_unit(self):
+        """Return (ux, uy) unit vector along this edge, or (0, 0) if degenerate."""
+        dx = self.end.x - self.start.x
+        dy = self.end.y - self.start.y
+        length = sqrt(dx * dx + dy * dy)
+        if length == 0:
+            return (0.0, 0.0)
+        return (dx / length, dy / length)
+
+    def is_cardinal(self) -> bool:
+        """True if the edge is axis-aligned (horizontal or vertical)."""
+        return self.start.x == self.end.x or self.start.y == self.end.y
+
+    def rasterize_unit_segments(self):
+        """Yield unit-segment keys (sorted tuple of two points) along the edge.
+
+        Assumes grid-aligned (Manhattan) edges. Each key is ((x1, y1), (x2, y2)) with points sorted.
+        """
+        x1, y1 = int(self.start.x), int(self.start.y)
+        x2, y2 = int(self.end.x), int(self.end.y)
+        dx = 1 if x2 > x1 else -1 if x2 < x1 else 0
+        dy = 1 if y2 > y1 else -1 if y2 < y1 else 0
+        cx, cy = x1, y1
+        while (cx != x2 or cy != y2):
+            nx, ny = cx + dx, cy + dy
+            yield tuple(sorted(((cx, cy), (nx, ny))))
+            cx, cy = nx, ny
