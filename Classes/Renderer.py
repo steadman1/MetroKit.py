@@ -173,29 +173,17 @@ class Renderer:
                 groups.setdefault(key, []).append((i, v))
         return groups
 
-    def _station_track_direction(self, lines: list[Line], key: tuple) -> tuple[float, float]:
-        """Average direction of incident tracks at this station, across all lines."""
-        dirs: list[tuple[float, float]] = []
-        for line in lines:
-            for seg in line.segments:
-                for v in seg.vertices:
-                    if v.type.value == VertexType.STATION.value and (v.location.x, v.location.y) == key:
-                        for e in seg.edges:
-                            if e.start.x == key[0] and e.start.y == key[1]:
-                                d = self._unit(e.start, e.end)
-                                if d != (0.0, 0.0):
-                                    dirs.append(d)
-                            elif e.end.x == key[0] and e.end.y == key[1]:
-                                d = self._unit(e.end, e.start)
-                                if d != (0.0, 0.0):
-                                    dirs.append(d)
-        if not dirs:
-            return (1.0, 0.0)
-        avg = (sum(d[0] for d in dirs) / len(dirs), sum(d[1] for d in dirs) / len(dirs))
-        mag = math.sqrt(avg[0] ** 2 + avg[1] ** 2)
-        if mag == 0:
-            return (1.0, 0.0)
-        return (avg[0] / mag, avg[1] / mag)
+    def _station_radius(self, key: tuple, station_groups: dict) -> float:
+        """Circle radius for a station location. Shared stations get a larger
+        circle so it caps all the side-by-side tracks underneath."""
+        group = station_groups.get(key, [])
+        n = len(group)
+        if n <= 1:
+            return STATION_R
+        step = STROKE * OFFSET_STEP_FACTOR
+        # perpendicular spread of tracks is (n-1)*step; circle must cover that
+        # plus the stroke width, with a small pad
+        return STATION_R + (n - 1) / 2.0 * step + STROKE / 2.0
 
     # ---------- drawing ----------
 
@@ -246,7 +234,7 @@ class Renderer:
         ))
 
     def _draw_line_path(self, dwg: svgwrite.Drawing, line: Line, line_index: int, shared_map: dict,
-                        station_groups: dict, station_circle_positions: dict):
+                        station_groups: dict):
         color = self._get_color(line_index)
         pts = self._line_polyline(line)
         if len(pts) < 2:
@@ -289,27 +277,11 @@ class Renderer:
                 start_px = (start_px[0] + dir_[0] * BEVEL_PX + perp[0] * offset,
                             start_px[1] + dir_[1] * BEVEL_PX + perp[1] * offset)
             elif start_is_station:
-                # Trim to the circle edge along the track direction,
-                # accounting for the spread position of this line's circle.
-                circle_pos = station_circle_positions[start_key][line_index]
-                # Direction from circle center to track start
-                dx = start_px[0] - circle_pos[0]
-                dy = start_px[1] - circle_pos[1]
-                mag = math.sqrt(dx * dx + dy * dy)
-                if mag == 0:
-                    # Circle is at the same point as the track start (single-line station);
-                    # trim by circle radius + pad along track direction
-                    start_px = (start_px[0] + dir_[0] * (STATION_R + STATION_EDGE_PAD) + perp[0] * offset,
-                                start_px[1] + dir_[1] * (STATION_R + STATION_EDGE_PAD) + perp[1] * offset)
-                else:
-                    # Trim along the track direction, but stop at the circle edge
-                    # along the track direction (not the circle center direction).
-                    # Circle edge along track direction: project circle onto track axis.
-                    # Simplest robust approach: trim by circle radius + pad along track dir,
-                    # then shift so the line ends at the circle edge.
-                    trim = STATION_R + STATION_EDGE_PAD
-                    start_px = (start_px[0] + dir_[0] * trim + perp[0] * offset,
-                                start_px[1] + dir_[1] * trim + perp[1] * offset)
+                # Trim to the shared circle edge along the track direction
+                radius = self._station_radius(start_key, station_groups)
+                trim = radius + STATION_EDGE_PAD
+                start_px = (start_px[0] + dir_[0] * trim + perp[0] * offset,
+                            start_px[1] + dir_[1] * trim + perp[1] * offset)
             else:
                 start_px = (start_px[0] + perp[0] * offset, start_px[1] + perp[1] * offset)
 
@@ -318,8 +290,8 @@ class Renderer:
                 end_px = (end_px[0] - dir_[0] * BEVEL_PX + perp[0] * offset,
                           end_px[1] - dir_[1] * BEVEL_PX + perp[1] * offset)
             elif end_is_station:
-                circle_pos = station_circle_positions[end_key][line_index]
-                trim = STATION_R + STATION_EDGE_PAD
+                radius = self._station_radius(end_key, station_groups)
+                trim = radius + STATION_EDGE_PAD
                 end_px = (end_px[0] - dir_[0] * trim + perp[0] * offset,
                           end_px[1] - dir_[1] * trim + perp[1] * offset)
             else:
@@ -327,11 +299,11 @@ class Renderer:
 
             self._draw_run_path(dwg, start_px, end_px, color, STROKE)
 
-    def _draw_station(self, dwg: svgwrite.Drawing, pos: tuple[float, float]):
+    def _draw_station(self, dwg: svgwrite.Drawing, pos: tuple[float, float], radius: float):
         dwg.add(
             dwg.circle(
                 center=pos,
-                r=STATION_R,
+                r=radius,
                 fill="white",
                 stroke="black",
                 stroke_width=STATION_STROKE_W,
@@ -355,33 +327,15 @@ class Renderer:
         # Build station groups
         station_groups = self._station_groups(lines)
 
-        # Compute circle positions per station group (spread along track direction)
-        station_circle_positions: dict = {}
+        # Draw lines first (so stations sit on top)
+        for i, line in enumerate(lines):
+            self._draw_line_path(dwg, line, i, shared_map, station_groups)
+
+        # Draw stations on top — one circle per location
         for key, group in station_groups.items():
             x, y = key
             base_px = self._get_cell_pos(x, y)
-            n = len(group)
-            if n <= 1:
-                li, v = group[0]
-                station_circle_positions[key] = {li: base_px}
-            else:
-                track_dir = self._station_track_direction(lines, key)
-                step = STATION_R * 2.4
-                pos_map: dict = {}
-                for idx, (li, v) in enumerate(group):
-                    offset = (idx - (n - 1) / 2.0) * step
-                    pos_map[li] = (base_px[0] + track_dir[0] * offset,
-                                   base_px[1] + track_dir[1] * offset)
-                station_circle_positions[key] = pos_map
-
-        # Draw lines first (so stations sit on top)
-        for i, line in enumerate(lines):
-            self._draw_line_path(dwg, line, i, shared_map, station_groups, station_circle_positions)
-
-        # Draw stations on top — one circle per line per shared station
-        for key, group in station_groups.items():
-            for li, v in group:
-                pos = station_circle_positions[key][li]
-                self._draw_station(dwg, pos)
+            radius = self._station_radius(key, station_groups)
+            self._draw_station(dwg, base_px, radius)
 
         dwg.save()
