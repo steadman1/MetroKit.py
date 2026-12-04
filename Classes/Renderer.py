@@ -28,7 +28,7 @@ COLORS = [
 
 STROKE = 5.0
 BEVEL_PX = 12.0
-OFFSET_STEP_FACTOR = 2.2  # perpendicular spacing between shared tracks, as multiple of STROKE
+OFFSET_STEP_FACTOR = 1.0  # perpendicular spacing between shared tracks, as multiple of STROKE (1.0 = touching)
 STATION_R = 5.0
 STATION_STROKE_W = 2.0
 STATION_EDGE_PAD = 2.0  # extra gap between line end and station circle edge
@@ -226,17 +226,21 @@ class Renderer:
         # outgoing trim point
         p_out = (c_px[0] + d_out[0] * r + perp_out[0] * o_out, c_px[1] + d_out[1] * r + perp_out[1] * o_out)
 
-        # control point: shift the corner by the average offset along the
-        # angle bisector of the two perpendiculars. This produces a smooth arc
-        # that respects both the incoming and outgoing offsets.
-        perp_avg = (perp_in[0] + perp_out[0], perp_in[1] + perp_out[1])
-        mag = math.sqrt(perp_avg[0] ** 2 + perp_avg[1] ** 2)
-        if mag == 0:
-            perp_avg = perp_in
+        # Control point for a quadratic bezier that is tangent to BOTH
+        # segments at p_in and p_out: it must lie on the line through p_in
+        # along d_in and on the line through p_out along d_out.
+        # Solve: p_in + lam*d_in = p_out + mu*d_out
+        #   lam = ((p_out - p_in) x d_out) / (d_in x d_out)
+        vx = p_out[0] - p_in[0]
+        vy = p_out[1] - p_in[1]
+        cross = d_in[0] * d_out[1] - d_in[1] * d_out[0]
+        if abs(cross) < 1e-9:
+            # Parallel segments — shouldn't happen at a real corner; fall back
+            # to the corner itself.
+            control = (c_px[0], c_px[1])
         else:
-            perp_avg = (perp_avg[0] / mag, perp_avg[1] / mag)
-        o_avg = (o_in + o_out) / 2.0
-        control = (c_px[0] + perp_avg[0] * o_avg, c_px[1] + perp_avg[1] * o_avg)
+            lam = (vx * d_out[1] - vy * d_out[0]) / cross
+            control = (p_in[0] + lam * d_in[0], p_in[1] + lam * d_in[1])
 
         # quadratic bezier M p_in Q control p_out
         d_str = f"M {p_in[0]},{p_in[1]} Q {control[0]},{control[1]} {p_out[0]},{p_out[1]}"
