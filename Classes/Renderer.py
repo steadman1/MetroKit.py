@@ -32,6 +32,8 @@ OFFSET_STEP_FACTOR = 1.0  # perpendicular spacing between shared tracks, as mult
 STATION_R = 5.0
 STATION_STROKE_W = 2.0
 STATION_EDGE_PAD = 2.0  # extra gap between line end and station circle edge
+CAPSULE_PAD = 4.0      # extra width around the side-by-side tracks
+CAPSULE_LEN_EXTRA = 10.0  # extra capsule length along the axis (beyond width)
 
 class Renderer:
     def __init__(self, GRID_SIZE: tuple[int, int], CELL_SIZE: int) -> None:
@@ -185,17 +187,147 @@ class Renderer:
                 groups.setdefault(key, []).append((i, v))
         return groups
 
-    def _station_radius(self, key: tuple, station_groups: dict) -> float:
-        """Circle radius for a station location. Shared stations get a larger
-        circle so it caps all the side-by-side tracks underneath."""
+    def _station_touch_dirs(self, lines: list[Line], shared_map: dict) -> dict:
+        """station key -> list of (line_index, outward unit dir in grid coords).
+        Outward means away from the station along the track."""
+        touch: dict = {}
+        for li, line in enumerate(lines):
+            pts = self._line_polyline(line)
+            runs = self._line_runs(pts, li, shared_map)
+            for run in runs:
+                s = run["start"]
+                e = run["end"]
+                d = run["dir"]
+                for v in line.stations:
+                    key = (v.location.x, v.location.y)
+                    sx, sy = v.location.x, v.location.y
+                    horizontal = abs(d[0]) > abs(d[1])
+                    on_axis = (abs(sy - s.y) < 1e-6) if horizontal else (abs(sx - s.x) < 1e-6)
+                    if not on_axis:
+                        continue
+                    along = sx if horizontal else sy
+                    lo = min(s.x if horizontal else s.y, e.x if horizontal else e.y)
+                    hi = max(s.x if horizontal else s.y, e.x if horizontal else e.y)
+                    if along < lo - 1e-6 or along > hi + 1e-6:
+                        continue
+                    is_start = (abs(sx - s.x) < 1e-6 and abs(sy - s.y) < 1e-6)
+                    is_end = (abs(sx - e.x) < 1e-6 and abs(sy - e.y) < 1e-6)
+                    if is_start and not is_end:
+                        # run starts at station: track extends away in dir d
+                        touch.setdefault(key, []).append((li, d))
+                    elif is_end and not is_start:
+                        # run ends at station: track extends away in -d
+                        touch.setdefault(key, []).append((li, (-d[0], -d[1])))
+                    else:
+                        # mid-run (or zero-length) station: both directions
+                        touch.setdefault(key, []).append((li, d))
+                        touch.setdefault(key, []).append((li, (-d[0], -d[1])))
+        # collapse duplicate (line, dir) entries
+        collapsed: dict = {}
+        for key, lst in touch.items():
+            seen = set()
+            out = []
+            for li, d in lst:
+                sig = (li, round(d[0], 6), round(d[1], 6))
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                out.append((li, d))
+            collapsed[key] = out
+        return collapsed
+
+    def _station_capsule(self, key: tuple, station_groups: dict, touch_dirs: dict,
+                         lines: list[Line], shared_map: dict) -> dict:
+        """Geometry for a station location. Returns either a circle dict
+        {kind:'circle', r} or a capsule dict {kind:'capsule', axis, center,
+        half_len, r}."""
         group = station_groups.get(key, [])
-        n = len(group)
-        if n <= 1:
-            return STATION_R
+        distinct = len({li for li, _ in group})
+        if distinct <= 1:
+            return {"kind": "circle", "r": STATION_R}
+
+        base_px = self._get_cell_pos(key[0], key[1])
         step = STROKE * OFFSET_STEP_FACTOR
-        # perpendicular spread of tracks is (n-1)*step; circle must cover that
-        # plus the stroke width, with a small pad
-        return STATION_R + (n - 1) / 2.0 * step + STROKE / 2.0
+        width = (distinct - 1) * step + STROKE + 2 * (CAPSULE_PAD / 2.0)
+        length = width + CAPSULE_LEN_EXTRA
+        half_len = (length - width) / 2.0  # straight half-length along axis
+
+        # collect touch directions for this station
+        dirs = touch_dirs.get(key, [])
+        # straight-through line: a line whose two touch dirs are opposite
+        axis = None
+        for i in range(len(dirs)):
+            for j in range(i + 1, len(dirs)):
+                d1, d2 = dirs[i][1], dirs[j][1]
+                if dirs[i][0] == dirs[j][0] and abs(d1[0] + d2[0]) < 1e-6 and abs(d1[1] + d2[1]) < 1e-6:
+                    axis = d1  # straight-through line -> its axis
+                    break
+            if axis is not None:
+                break
+        if axis is None:
+            # count horizontal vs vertical touches
+            h = 0
+            v = 0
+            for _, d in dirs:
+                if abs(d[0]) > abs(d[1]):
+                    h += 1
+                else:
+                    v += 1
+            axis = (0.0, 1.0) if v >= h else (1.0, 0.0)
+
+        # normalize axis to unit length
+        mag = math.hypot(axis[0], axis[1])
+        axis = (axis[0] / mag, axis[1] / mag)
+
+        # mean touch dir -> flip axis so it points toward the tracks
+        mean = (0.0, 0.0)
+        for _, d in dirs:
+            mean = (mean[0] + d[0], mean[1] + d[1])
+        if len(dirs) > 0:
+            mean = (mean[0] / len(dirs), mean[1] / len(dirs))
+            if mean[0] * axis[0] + mean[1] * axis[1] < 0:
+                axis = (-axis[0], -axis[1])
+
+        # center the capsule on the station point itself; extra length is
+        # split symmetrically along the axis so the station stays centered
+        center = base_px
+
+        return {
+            "kind": "capsule",
+            "axis": axis,
+            "center": center,
+            "half_len": half_len,
+            "r": width / 2.0,
+            "width": width,
+            "length": length,
+        }
+
+    def _capsule_boundary_distance(self, center: tuple, axis: tuple, half_len: float,
+                                    r: float, d: tuple) -> float:
+        """Distance from center along unit dir d to the capsule boundary."""
+        h = half_len
+        ax, ay = axis
+        cx, cy = center
+        # segment from A to B
+        A = (cx - ax * h, cy - ay * h)
+        def dist_at(t):
+            px = cx + t * d[0]
+            py = cy + t * d[1]
+            vx = px - A[0]
+            vy = py - A[1]
+            s = vx * ax + vy * ay
+            s = max(0.0, min(2.0 * h, s))
+            qx = A[0] + ax * s
+            qy = A[1] + ay * s
+            return math.hypot(px - qx, py - qy)
+        lo, hi = 0.0, 400.0
+        for _ in range(40):
+            mid = (lo + hi) / 2.0
+            if dist_at(mid) - r < 0:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2.0
 
     # ---------- drawing ----------
 
@@ -252,7 +384,7 @@ class Renderer:
         ))
 
     def _draw_line_path(self, dwg: svgwrite.Drawing, line: Line, line_index: int, shared_map: dict,
-                        station_groups: dict):
+                        station_groups: dict, station_shapes: dict):
         color = self._get_color(line_index)
         pts = self._line_polyline(line)
         if len(pts) < 2:
@@ -295,9 +427,8 @@ class Renderer:
                 start_px = (start_px[0] + dir_[0] * BEVEL_PX + perp[0] * offset,
                             start_px[1] + dir_[1] * BEVEL_PX + perp[1] * offset)
             elif start_is_station:
-                # Trim to the shared circle edge along the track direction
-                radius = self._station_radius(start_key, station_groups)
-                trim = radius + STATION_EDGE_PAD
+                shape = station_shapes.get(start_key, {"kind": "circle", "r": STATION_R})
+                trim = self._trim_distance(shape, dir_) + STATION_EDGE_PAD
                 start_px = (start_px[0] + dir_[0] * trim + perp[0] * offset,
                             start_px[1] + dir_[1] * trim + perp[1] * offset)
             else:
@@ -308,8 +439,8 @@ class Renderer:
                 end_px = (end_px[0] - dir_[0] * BEVEL_PX + perp[0] * offset,
                           end_px[1] - dir_[1] * BEVEL_PX + perp[1] * offset)
             elif end_is_station:
-                radius = self._station_radius(end_key, station_groups)
-                trim = radius + STATION_EDGE_PAD
+                shape = station_shapes.get(end_key, {"kind": "circle", "r": STATION_R})
+                trim = self._trim_distance(shape, (-dir_[0], -dir_[1])) + STATION_EDGE_PAD
                 end_px = (end_px[0] - dir_[0] * trim + perp[0] * offset,
                           end_px[1] - dir_[1] * trim + perp[1] * offset)
             else:
@@ -317,16 +448,66 @@ class Renderer:
 
             self._draw_run_path(dwg, start_px, end_px, color, STROKE)
 
-    def _draw_station(self, dwg: svgwrite.Drawing, pos: tuple[float, float], radius: float):
-        dwg.add(
-            dwg.circle(
-                center=pos,
-                r=radius,
-                fill="white",
-                stroke="black",
-                stroke_width=STATION_STROKE_W,
+    def _trim_distance(self, shape: dict, outward_dir: tuple) -> float:
+        """Distance from station center along outward_dir (grid coords) to the
+        station shape boundary. outward_dir may be grid or pixel-space (unit)."""
+        if shape["kind"] == "circle":
+            return shape["r"]
+        center = shape["center"]
+        axis = shape["axis"]
+        half_len = shape["half_len"]
+        r = shape["r"]
+        # convert grid-space direction to pixel-space (same unit scale, 1 cell = cell_px px)
+        d = (outward_dir[0], outward_dir[1])
+        return self._capsule_boundary_distance(center, axis, half_len, r, d)
+
+    def _draw_station(self, dwg: svgwrite.Drawing, key: tuple, shape: dict):
+        if shape["kind"] == "circle":
+            pos = self._get_cell_pos(key[0], key[1])
+            dwg.add(
+                dwg.circle(
+                    center=pos,
+                    r=shape["r"],
+                    fill="white",
+                    stroke="black",
+                    stroke_width=STATION_STROKE_W,
+                )
             )
+            return
+
+        # capsule
+        axis = shape["axis"]
+        center = shape["center"]
+        half_len = shape["half_len"]
+        r = shape["r"]
+        ax, ay = axis
+        cx, cy = center
+        A = (cx - ax * half_len, cy - ay * half_len)
+        B = (cx + ax * half_len, cy + ay * half_len)
+
+        # path: semicircle cap at A, line to B, semicircle cap at B
+        # Build arc endpoints using perpendicular
+        px, py = -ay, ax
+        # A-cap: from B side going around A
+        pA1 = (A[0] + px * r, A[1] + py * r)
+        pA2 = (A[0] - px * r, A[1] - py * r)
+        pB1 = (B[0] + px * r, B[1] + py * r)
+        pB2 = (B[0] - px * r, B[1] - py * r)
+
+        d_str = (
+            f"M {pA1[0]},{pA1[1]}"
+            f" L {pB1[0]},{pB1[1]}"
+            f" A {r},{r} 0 0 0 {pB2[0]},{pB2[1]}"
+            f" L {pA2[0]},{pA2[1]}"
+            f" A {r},{r} 0 0 0 {pA1[0]},{pA1[1]}"
+            f" Z"
         )
+        dwg.add(dwg.path(
+            d=d_str,
+            fill="white",
+            stroke="black",
+            stroke_width=STATION_STROKE_W,
+        ))
 
     def draw_metro(self, lines: list[Line], filename: str = "graph.svg"):
         width = self.GRID_SIZE[0] * self.cell_px + 2 * self.PADDING
@@ -345,15 +526,18 @@ class Renderer:
         # Build station groups
         station_groups = self._station_groups(lines)
 
+        # Build touch dirs and capsule shapes
+        touch_dirs = self._station_touch_dirs(lines, shared_map)
+        station_shapes = {}
+        for key, group in station_groups.items():
+            station_shapes[key] = self._station_capsule(key, station_groups, touch_dirs, lines, shared_map)
+
         # Draw lines first (so stations sit on top)
         for i, line in enumerate(lines):
-            self._draw_line_path(dwg, line, i, shared_map, station_groups)
+            self._draw_line_path(dwg, line, i, shared_map, station_groups, station_shapes)
 
-        # Draw stations on top — one circle per location
+        # Draw stations on top — one shape per location
         for key, group in station_groups.items():
-            x, y = key
-            base_px = self._get_cell_pos(x, y)
-            radius = self._station_radius(key, station_groups)
-            self._draw_station(dwg, base_px, radius)
+            self._draw_station(dwg, key, station_shapes[key])
 
         dwg.save()
