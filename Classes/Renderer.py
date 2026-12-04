@@ -29,6 +29,9 @@ COLORS = [
 STROKE = 5.0
 BEVEL_PX = 12.0
 OFFSET_STEP_FACTOR = 1.3  # perpendicular spacing between shared tracks, as multiple of STROKE
+STATION_R = 5.0
+STATION_STROKE_W = 2.0
+STATION_EDGE_PAD = 2.0  # extra gap between line end and station circle edge
 
 class Renderer:
     def __init__(self, GRID_SIZE: tuple[int, int], CELL_SIZE: int) -> None:
@@ -161,6 +164,39 @@ class Renderer:
             "o_out": cur_run["offset"],
         }
 
+    def _station_groups(self, lines: list[Line]) -> dict:
+        """location key -> list of (line_index, station Vertex) for that location."""
+        groups: dict = {}
+        for i, line in enumerate(lines):
+            for v in line.stations:
+                key = (v.location.x, v.location.y)
+                groups.setdefault(key, []).append((i, v))
+        return groups
+
+    def _station_track_direction(self, lines: list[Line], key: tuple) -> tuple[float, float]:
+        """Average direction of incident tracks at this station, across all lines."""
+        dirs: list[tuple[float, float]] = []
+        for line in lines:
+            for seg in line.segments:
+                for v in seg.vertices:
+                    if v.type.value == VertexType.STATION.value and (v.location.x, v.location.y) == key:
+                        for e in seg.edges:
+                            if e.start.x == key[0] and e.start.y == key[1]:
+                                d = self._unit(e.start, e.end)
+                                if d != (0.0, 0.0):
+                                    dirs.append(d)
+                            elif e.end.x == key[0] and e.end.y == key[1]:
+                                d = self._unit(e.end, e.start)
+                                if d != (0.0, 0.0):
+                                    dirs.append(d)
+        if not dirs:
+            return (1.0, 0.0)
+        avg = (sum(d[0] for d in dirs) / len(dirs), sum(d[1] for d in dirs) / len(dirs))
+        mag = math.sqrt(avg[0] ** 2 + avg[1] ** 2)
+        if mag == 0:
+            return (1.0, 0.0)
+        return (avg[0] / mag, avg[1] / mag)
+
     # ---------- drawing ----------
 
     def _draw_run_path(self, dwg: svgwrite.Drawing, start_px: tuple, end_px: tuple, color: str, width: float):
@@ -209,7 +245,8 @@ class Renderer:
             stroke_width=STROKE,
         ))
 
-    def _draw_line_path(self, dwg: svgwrite.Drawing, line: Line, line_index: int, shared_map: dict):
+    def _draw_line_path(self, dwg: svgwrite.Drawing, line: Line, line_index: int, shared_map: dict,
+                        station_groups: dict, station_circle_positions: dict):
         color = self._get_color(line_index)
         pts = self._line_polyline(line)
         if len(pts) < 2:
@@ -219,9 +256,18 @@ class Renderer:
         if not runs:
             return
 
-        # Draw bevels first (so they sit under the run endpoints)
+        # Build a set of station grid points for this line
+        line_station_points = set()
+        for v in line.stations:
+            line_station_points.add((v.location.x, v.location.y))
+
+        # Draw bevels first (so they sit under the run endpoints).
+        # Skip bevels at station corners — the line must not curve under the station.
         for i in range(1, len(runs)):
             corner = self._corner_info(runs, i)
+            corner_key = (corner["point"].x, corner["point"].y)
+            if corner_key in line_station_points:
+                continue
             self._draw_bevel(dwg, corner, color)
 
         # Draw runs
@@ -230,20 +276,52 @@ class Renderer:
             perp = self._perp(dir_)
             offset = run["offset"]
 
+            start_key = (run["start"].x, run["start"].y)
+            end_key = (run["end"].x, run["end"].y)
+            start_is_station = start_key in line_station_points
+            end_is_station = end_key in line_station_points
+
             start_px = self._get_cell_pos(run["start"].x, run["start"].y)
             end_px = self._get_cell_pos(run["end"].x, run["end"].y)
 
-            # Trim at start corner
-            if run["has_start_corner"]:
+            # Start trim
+            if run["has_start_corner"] and not start_is_station:
                 start_px = (start_px[0] + dir_[0] * BEVEL_PX + perp[0] * offset,
                             start_px[1] + dir_[1] * BEVEL_PX + perp[1] * offset)
+            elif start_is_station:
+                # Trim to the circle edge along the track direction,
+                # accounting for the spread position of this line's circle.
+                circle_pos = station_circle_positions[start_key][line_index]
+                # Direction from circle center to track start
+                dx = start_px[0] - circle_pos[0]
+                dy = start_px[1] - circle_pos[1]
+                mag = math.sqrt(dx * dx + dy * dy)
+                if mag == 0:
+                    # Circle is at the same point as the track start (single-line station);
+                    # trim by circle radius + pad along track direction
+                    start_px = (start_px[0] + dir_[0] * (STATION_R + STATION_EDGE_PAD) + perp[0] * offset,
+                                start_px[1] + dir_[1] * (STATION_R + STATION_EDGE_PAD) + perp[1] * offset)
+                else:
+                    # Trim along the track direction, but stop at the circle edge
+                    # along the track direction (not the circle center direction).
+                    # Circle edge along track direction: project circle onto track axis.
+                    # Simplest robust approach: trim by circle radius + pad along track dir,
+                    # then shift so the line ends at the circle edge.
+                    trim = STATION_R + STATION_EDGE_PAD
+                    start_px = (start_px[0] + dir_[0] * trim + perp[0] * offset,
+                                start_px[1] + dir_[1] * trim + perp[1] * offset)
             else:
                 start_px = (start_px[0] + perp[0] * offset, start_px[1] + perp[1] * offset)
 
-            # Trim at end corner
-            if run["has_end_corner"]:
+            # End trim
+            if run["has_end_corner"] and not end_is_station:
                 end_px = (end_px[0] - dir_[0] * BEVEL_PX + perp[0] * offset,
                           end_px[1] - dir_[1] * BEVEL_PX + perp[1] * offset)
+            elif end_is_station:
+                circle_pos = station_circle_positions[end_key][line_index]
+                trim = STATION_R + STATION_EDGE_PAD
+                end_px = (end_px[0] - dir_[0] * trim + perp[0] * offset,
+                          end_px[1] - dir_[1] * trim + perp[1] * offset)
             else:
                 end_px = (end_px[0] + perp[0] * offset, end_px[1] + perp[1] * offset)
 
@@ -253,10 +331,10 @@ class Renderer:
         dwg.add(
             dwg.circle(
                 center=pos,
-                r=5,
+                r=STATION_R,
                 fill="white",
                 stroke="black",
-                stroke_width=2,
+                stroke_width=STATION_STROKE_W,
             )
         )
 
@@ -274,20 +352,36 @@ class Renderer:
         # Build shared-track map once
         shared_map = self._build_shared_map(lines)
 
-        # Draw lines (edges + bevels)
+        # Build station groups
+        station_groups = self._station_groups(lines)
+
+        # Compute circle positions per station group (spread along track direction)
+        station_circle_positions: dict = {}
+        for key, group in station_groups.items():
+            x, y = key
+            base_px = self._get_cell_pos(x, y)
+            n = len(group)
+            if n <= 1:
+                li, v = group[0]
+                station_circle_positions[key] = {li: base_px}
+            else:
+                track_dir = self._station_track_direction(lines, key)
+                step = STATION_R * 2.4
+                pos_map: dict = {}
+                for idx, (li, v) in enumerate(group):
+                    offset = (idx - (n - 1) / 2.0) * step
+                    pos_map[li] = (base_px[0] + track_dir[0] * offset,
+                                   base_px[1] + track_dir[1] * offset)
+                station_circle_positions[key] = pos_map
+
+        # Draw lines first (so stations sit on top)
         for i, line in enumerate(lines):
-            self._draw_line_path(dwg, line, i, shared_map)
+            self._draw_line_path(dwg, line, i, shared_map, station_groups, station_circle_positions)
 
-        # Collect stations: location key -> Vertex
-        station_vertex: dict = {}
-        for line in lines:
-            for v in line.stations:
-                key = (v.location.x, v.location.y)
-                station_vertex[key] = v
-
-        # Draw stations on top
-        for key, v in station_vertex.items():
-            pos = self._get_cell_pos(v.location.x, v.location.y)
-            self._draw_station(dwg, pos)
+        # Draw stations on top — one circle per line per shared station
+        for key, group in station_groups.items():
+            for li, v in group:
+                pos = station_circle_positions[key][li]
+                self._draw_station(dwg, pos)
 
         dwg.save()
