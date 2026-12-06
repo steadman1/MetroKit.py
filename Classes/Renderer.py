@@ -2,15 +2,14 @@ import os
 from pathlib import Path
 import sys
 import math
+from itertools import permutations
 import svgwrite
 
 absolute_path = os.path.abspath(os.path.join(os.path.dirname(__file__)))
 sys.path.append(absolute_path)
 
-from Edge import Edge
 from Lines import Line
 from Point import Point
-from Vertex import Vertex, VertexType
 
 SVG_OUTPUT_PATH = Path.cwd().joinpath("svgs")
 
@@ -27,13 +26,58 @@ COLORS = [
 ]
 
 STROKE = 5.0
-BEVEL_PX = 12.0
-OFFSET_STEP_FACTOR = 1.0  # perpendicular spacing between shared tracks, as multiple of STROKE (1.0 = touching)
-STATION_R = 5.0
-STATION_STROKE_W = 2.0
-STATION_EDGE_PAD = 2.0  # extra gap between line end and station circle edge
-CAPSULE_PAD = 4.0      # extra width around the side-by-side tracks
-CAPSULE_LEN_EXTRA = 10.0  # extra capsule length along the axis (beyond width)
+TURN_RADIUS = 12.0        # radius of a 90deg turn on the centre lane (px); 0 = sharp corners
+OFFSET_STEP_FACTOR = 1.0  # spacing between side-by-side lanes, as a multiple of STROKE (1.0 = touching)
+STATION_R = 6.0           # every station (circle or capsule) is 2 * STATION_R wide
+STATION_STROKE_W = 2.5
+MAX_ORDER_SWEEPS = 8      # passes of the lane-order search
+
+LANE_STEP = STROKE * OFFSET_STEP_FACTOR
+EPS = 1e-6
+
+
+class _Run:
+    """A maximal straight stretch of one line. It keeps one lane (a fixed
+    perpendicular offset) along its whole length, so a line never jogs
+    sideways mid-stretch; it can only change lane by turning 90deg."""
+
+    def __init__(self, line: int, start: tuple, end: tuple) -> None:
+        self.line = line
+        self.start = start
+        self.end = end
+        self.dir = (_sign(end[0] - start[0]), _sign(end[1] - start[1]))
+        self.orient = "H" if self.dir[1] == 0 else "V"
+        if self.orient == "H":
+            self.coord = start[1]
+            self.lo, self.hi = sorted((start[0], end[0]))
+        else:
+            self.coord = start[0]
+            self.lo, self.hi = sorted((start[1], end[1]))
+        self.lane = 0
+        self.offset = 0.0
+        self.comp = -1
+        self.prev = None  # run before this one on the same line (meets at self.start)
+        self.next = None  # run after this one (meets at self.end)
+
+    def along(self, p: tuple) -> float:
+        return p[0] if self.orient == "H" else p[1]
+
+    def lateral(self) -> tuple:
+        """Pixel shift of this run off its grid row/column."""
+        return (0.0, self.offset) if self.orient == "H" else (self.offset, 0.0)
+
+
+def _sign(v: float) -> int:
+    return (v > 0) - (v < 0)
+
+
+def _dot(a: tuple, b: tuple) -> float:
+    return a[0] * b[0] + a[1] * b[1]
+
+
+def _sub(a: tuple, b: tuple) -> tuple:
+    return (a[0] - b[0], a[1] - b[1])
+
 
 class Renderer:
     def __init__(self, GRID_SIZE: tuple[int, int], CELL_SIZE: int) -> None:
@@ -51,20 +95,8 @@ class Renderer:
             return COLORS[index]
         return "#000000"
 
-    def _get_cell_pos(self, x: int, y: int) -> tuple[float, float]:
+    def _get_cell_pos(self, x: float, y: float) -> tuple[float, float]:
         return (x * self.cell_px + self.PADDING, y * self.cell_px + self.PADDING)
-
-    def _unit(self, a: Point, b: Point) -> tuple[float, float]:
-        dx = b.x - a.x
-        dy = b.y - a.y
-        mag = math.sqrt(dx * dx + dy * dy)
-        if mag == 0:
-            return (0.0, 0.0)
-        return (dx / mag, dy / mag)
-
-    def _perp(self, d: tuple[float, float]) -> tuple[float, float]:
-        # perpendicular in screen coords (x right, y down)
-        return (-d[1], d[0])
 
     def _line_polyline(self, line: Line) -> list[Point]:
         """Ordered polyline points for a line (grid coords)."""
@@ -84,430 +116,319 @@ class Renderer:
                 pts = list(seg_pts)
         return pts
 
-    def _build_shared_map(self, lines: list[Line]):
-        """unit-segment key -> set of line indices that share it."""
-        line_segments: list[set] = []
-        for line in lines:
-            s: set = set()
-            for seg in line.segments:
-                for edge in seg.edges:
-                    for key in edge.rasterize_unit_segments():
-                        s.add(key)
-            line_segments.append(s)
-
-        shared_map: dict = {}
-        for i, s in enumerate(line_segments):
-            for key in s:
-                shared_map.setdefault(key, set()).add(i)
-        return shared_map
-
-    def _compute_offset(self, key: tuple, line_index: int, shared_map: dict) -> float:
-        group = shared_map.get(key, {line_index})
-        if len(group) <= 1:
-            return 0.0
-        members = sorted(group)
-        n = len(members)
-        idx = members.index(line_index)
-        step = STROKE * OFFSET_STEP_FACTOR
-        return (idx - (n - 1) / 2.0) * step
-
-    def _line_runs(self, pts: list[Point], line_index: int, shared_map: dict) -> list[dict]:
-        """Group polyline into runs of constant direction and offset."""
-        if len(pts) < 2:
-            return []
-
-        steps = []
-        for i in range(len(pts) - 1):
-            a, b = pts[i], pts[i + 1]
-            # Split multi-cell steps into unit segments so each unit
-            # segment gets its own offset from the shared map.
-            dx = b.x - a.x
-            dy = b.y - a.y
-            dist = abs(dx) + abs(dy)  # Manhattan distance (axis-aligned)
-            if dist == 0:
-                continue
-            ux = dx / dist
-            uy = dy / dist
-            for j in range(dist):
-                p1 = Point(a.x + ux * j, a.y + uy * j)
-                p2 = Point(a.x + ux * (j + 1), a.y + uy * (j + 1))
-                d = self._unit(p1, p2)
-                key = tuple(sorted(((p1.x, p1.y), (p2.x, p2.y))))
-                offset = self._compute_offset(key, line_index, shared_map)
-                steps.append({
-                    "start": Point(p1.x, p1.y),
-                    "end": Point(p2.x, p2.y),
-                    "dir": d,
-                    "offset": offset,
-                })
-
-        runs: list[dict] = []
-        for step in steps:
-            key = (round(step["dir"][0], 6), round(step["dir"][1], 6), round(step["offset"], 6))
-            if runs and runs[-1]["key"] == key:
-                runs[-1]["end"] = step["end"]
-                runs[-1]["points"].append(step["end"])
-            else:
-                runs.append({
-                    "key": key,
-                    "start": step["start"],
-                    "end": step["end"],
-                    "points": [step["start"], step["end"]],
-                    "dir": step["dir"],
-                    "offset": step["offset"],
-                })
-
-        # Mark start/end corners
-        for i, run in enumerate(runs):
-            run["has_start_corner"] = (i > 0)
-            run["has_end_corner"] = (i < len(runs) - 1)
-
-        return runs
-
-    def _corner_info(self, runs: list[dict], idx: int) -> dict:
-        """Corner info for the junction between run idx-1 and run idx."""
-        prev_run = runs[idx - 1]
-        cur_run = runs[idx]
-        return {
-            "point": Point(prev_run["end"].x, prev_run["end"].y),
-            "d_in": prev_run["dir"],
-            "perp_in": self._perp(prev_run["dir"]),
-            "o_in": prev_run["offset"],
-            "d_out": cur_run["dir"],
-            "perp_out": self._perp(cur_run["dir"]),
-            "o_out": cur_run["offset"],
-        }
-
     def _station_groups(self, lines: list[Line]) -> dict:
-        """location key -> list of (line_index, station Vertex) for that location."""
+        """location key -> sorted list of distinct line indices with a station there."""
         groups: dict = {}
         for i, line in enumerate(lines):
             for v in line.stations:
                 key = (v.location.x, v.location.y)
-                groups.setdefault(key, []).append((i, v))
+                if i not in groups.setdefault(key, []):
+                    groups[key].append(i)
+        for key in groups:
+            groups[key].sort()
         return groups
 
-    def _station_touch_dirs(self, lines: list[Line], shared_map: dict) -> dict:
-        """station key -> list of (line_index, outward unit dir in grid coords).
-        Outward means away from the station along the track."""
-        touch: dict = {}
-        for li, line in enumerate(lines):
-            pts = self._line_polyline(line)
-            runs = self._line_runs(pts, li, shared_map)
-            for run in runs:
-                s = run["start"]
-                e = run["end"]
-                d = run["dir"]
-                for v in line.stations:
-                    key = (v.location.x, v.location.y)
-                    sx, sy = v.location.x, v.location.y
-                    horizontal = abs(d[0]) > abs(d[1])
-                    on_axis = (abs(sy - s.y) < 1e-6) if horizontal else (abs(sx - s.x) < 1e-6)
-                    if not on_axis:
-                        continue
-                    along = sx if horizontal else sy
-                    lo = min(s.x if horizontal else s.y, e.x if horizontal else e.y)
-                    hi = max(s.x if horizontal else s.y, e.x if horizontal else e.y)
-                    if along < lo - 1e-6 or along > hi + 1e-6:
-                        continue
-                    is_start = (abs(sx - s.x) < 1e-6 and abs(sy - s.y) < 1e-6)
-                    is_end = (abs(sx - e.x) < 1e-6 and abs(sy - e.y) < 1e-6)
-                    if is_start and not is_end:
-                        # run starts at station: track extends away in dir d
-                        touch.setdefault(key, []).append((li, d))
-                    elif is_end and not is_start:
-                        # run ends at station: track extends away in -d
-                        touch.setdefault(key, []).append((li, (-d[0], -d[1])))
-                    else:
-                        # mid-run (or zero-length) station: both directions
-                        touch.setdefault(key, []).append((li, d))
-                        touch.setdefault(key, []).append((li, (-d[0], -d[1])))
-        # collapse duplicate (line, dir) entries
-        collapsed: dict = {}
-        for key, lst in touch.items():
-            seen = set()
-            out = []
-            for li, d in lst:
-                sig = (li, round(d[0], 6), round(d[1], 6))
-                if sig in seen:
-                    continue
-                seen.add(sig)
-                out.append((li, d))
-            collapsed[key] = out
-        return collapsed
+    # ---------- line structure ----------
 
-    def _station_capsule(self, key: tuple, station_groups: dict, touch_dirs: dict,
-                         lines: list[Line], shared_map: dict) -> dict:
-        """Geometry for a station location. Returns either a circle dict
-        {kind:'circle', r} or a capsule dict {kind:'capsule', axis, center,
-        half_len, r}."""
-        group = station_groups.get(key, [])
-        distinct = len({li for li, _ in group})
-        if distinct <= 1:
-            return {"kind": "circle", "r": STATION_R}
+    def _line_vertices(self, line: Line, station_keys: set) -> list[tuple]:
+        """Grid points of a line that matter for drawing: its ends, every 90deg
+        corner, and every station of the line (even mid-stretch)."""
+        pts = [(p.x, p.y) for p in self._line_polyline(line)]
+        dedup: list[tuple] = []
+        for p in pts:
+            if not dedup or dedup[-1] != p:
+                dedup.append(p)
+        if len(dedup) < 2:
+            return dedup
+        out = [dedup[0]]
+        for i in range(1, len(dedup) - 1):
+            a, b, c = dedup[i - 1], dedup[i], dedup[i + 1]
+            d1 = (_sign(b[0] - a[0]), _sign(b[1] - a[1]))
+            d2 = (_sign(c[0] - b[0]), _sign(c[1] - b[1]))
+            if d1 != d2 or b in station_keys:
+                out.append(b)
+        out.append(dedup[-1])
+        # stations strictly inside a polyline step (no polyline point there)
+        full: list[tuple] = [out[0]]
+        for a, b in zip(out, out[1:]):
+            d = (_sign(b[0] - a[0]), _sign(b[1] - a[1]))
+            n = int(round(abs(b[0] - a[0]) + abs(b[1] - a[1])))
+            for k in range(1, n):
+                q = (a[0] + d[0] * k, a[1] + d[1] * k)
+                if q in station_keys:
+                    full.append(q)
+            full.append(b)
+        return full
 
-        base_px = self._get_cell_pos(key[0], key[1])
-        step = STROKE * OFFSET_STEP_FACTOR
-        width = (distinct - 1) * step + STROKE + 2 * (CAPSULE_PAD / 2.0)
-        length = width + CAPSULE_LEN_EXTRA
-        half_len = (length - width) / 2.0  # straight half-length along axis
-
-        # collect touch directions for this station
-        dirs = touch_dirs.get(key, [])
-        # straight-through line: a line whose two touch dirs are opposite
-        axis = None
-        for i in range(len(dirs)):
-            for j in range(i + 1, len(dirs)):
-                d1, d2 = dirs[i][1], dirs[j][1]
-                if dirs[i][0] == dirs[j][0] and abs(d1[0] + d2[0]) < 1e-6 and abs(d1[1] + d2[1]) < 1e-6:
-                    axis = d1  # straight-through line -> its axis
-                    break
-            if axis is not None:
-                break
-        if axis is None:
-            # count horizontal vs vertical touches
-            h = 0
-            v = 0
-            for _, d in dirs:
-                if abs(d[0]) > abs(d[1]):
-                    h += 1
-                else:
-                    v += 1
-            axis = (0.0, 1.0) if v >= h else (1.0, 0.0)
-
-        # normalize axis to unit length
-        mag = math.hypot(axis[0], axis[1])
-        axis = (axis[0] / mag, axis[1] / mag)
-
-        # mean touch dir -> flip axis so it points toward the tracks
-        mean = (0.0, 0.0)
-        for _, d in dirs:
-            mean = (mean[0] + d[0], mean[1] + d[1])
-        if len(dirs) > 0:
-            mean = (mean[0] / len(dirs), mean[1] / len(dirs))
-            if mean[0] * axis[0] + mean[1] * axis[1] < 0:
-                axis = (-axis[0], -axis[1])
-
-        # center the capsule on the station point itself; extra length is
-        # split symmetrically along the axis so the station stays centered
-        center = base_px
-
-        return {
-            "kind": "capsule",
-            "axis": axis,
-            "center": center,
-            "half_len": half_len,
-            "r": width / 2.0,
-            "width": width,
-            "length": length,
-        }
-
-    def _capsule_boundary_distance(self, center: tuple, axis: tuple, half_len: float,
-                                    r: float, d: tuple) -> float:
-        """Distance from center along unit dir d to the capsule boundary."""
-        h = half_len
-        ax, ay = axis
-        cx, cy = center
-        # segment from A to B
-        A = (cx - ax * h, cy - ay * h)
-        def dist_at(t):
-            px = cx + t * d[0]
-            py = cy + t * d[1]
-            vx = px - A[0]
-            vy = py - A[1]
-            s = vx * ax + vy * ay
-            s = max(0.0, min(2.0 * h, s))
-            qx = A[0] + ax * s
-            qy = A[1] + ay * s
-            return math.hypot(px - qx, py - qy)
-        lo, hi = 0.0, 400.0
-        for _ in range(40):
-            mid = (lo + hi) / 2.0
-            if dist_at(mid) - r < 0:
-                lo = mid
+    def _build_runs(self, verts: list[tuple], line_index: int) -> tuple[list[_Run], list[int]]:
+        """Straight runs of a line, plus for each leg (verts[k] -> verts[k+1])
+        the index of the run it belongs to."""
+        runs: list[_Run] = []
+        leg_run: list[int] = []
+        for a, b in zip(verts, verts[1:]):
+            d = (_sign(b[0] - a[0]), _sign(b[1] - a[1]))
+            if runs and runs[-1].dir == d:
+                run = runs[-1]
+                run.end = b
+                run.lo, run.hi = sorted((run.lo, run.hi, run.along(b)))[0::2]
             else:
-                hi = mid
-        return (lo + hi) / 2.0
+                run = _Run(line_index, a, b)
+                if runs:
+                    run.prev = runs[-1]
+                    runs[-1].next = run
+                runs.append(run)
+            leg_run.append(len(runs) - 1)
+        return runs, leg_run
+
+    # ---------- lane assignment ----------
+
+    def _conflicts(self, runs: list[_Run], station_groups: dict) -> dict:
+        """run id -> set of run ids that need a different lane: other lines'
+        runs on the same row/column that share track, or that meet at a
+        station both lines serve (so they pass the capsule side by side)."""
+        conflicts: dict = {id(r): set() for r in runs}
+        by_track: dict = {}
+        for r in runs:
+            by_track.setdefault((r.orient, r.coord), []).append(r)
+        for group in by_track.values():
+            for i in range(len(group)):
+                for j in range(i + 1, len(group)):
+                    a, b = group[i], group[j]
+                    if a.line == b.line:
+                        continue
+                    lo = max(a.lo, b.lo)
+                    hi = min(a.hi, b.hi)
+                    if hi - lo > EPS:
+                        hit = True
+                    elif abs(hi - lo) <= EPS:
+                        p = (lo, a.coord) if a.orient == "H" else (a.coord, lo)
+                        served = station_groups.get(p, [])
+                        hit = a.line in served and b.line in served
+                    else:
+                        hit = False
+                    if hit:
+                        conflicts[id(a)].add(id(b))
+                        conflicts[id(b)].add(id(a))
+        return conflicts
+
+    def _components(self, runs: list[_Run], conflicts: dict) -> list[list[_Run]]:
+        by_id = {id(r): r for r in runs}
+        comps: list[list[_Run]] = []
+        seen: set = set()
+        for r in runs:
+            if id(r) in seen:
+                continue
+            stack = [id(r)]
+            seen.add(id(r))
+            comp = []
+            while stack:
+                rid = stack.pop()
+                comp.append(by_id[rid])
+                for nid in conflicts[rid]:
+                    if nid not in seen:
+                        seen.add(nid)
+                        stack.append(nid)
+            for c in comp:
+                c.comp = len(comps)
+            comps.append(comp)
+        return comps
+
+    def _assign_lanes(self, comp: list[_Run], order: tuple, conflicts: dict) -> None:
+        """Greedy lowest-free-lane in the given line order, then centre the
+        lanes on the grid row/column."""
+        rank = {li: k for k, li in enumerate(order)}
+        placed: dict = {}
+        for r in sorted(comp, key=lambda r: (rank[r.line], r.lo)):
+            used = {placed[n] for n in conflicts[id(r)] if n in placed}
+            lane = 0
+            while lane in used:
+                lane += 1
+            placed[id(r)] = lane
+            r.lane = lane
+        n_lanes = max(placed.values()) + 1
+        for r in comp:
+            r.offset = (r.lane - (n_lanes - 1) / 2.0) * LANE_STEP
+
+    def _end_events(self, run: _Run) -> list[tuple]:
+        """(grid point, outward dir along the run, dir the line turns to, neighbour run)
+        for each end of the run where the line carries on round a corner."""
+        events = []
+        if run.next is not None:
+            events.append((run.end, run.dir, run.next.dir, run.next))
+        if run.prev is not None:
+            back = (-run.dir[0], -run.dir[1])
+            events.append((run.start, back, (-run.prev.dir[0], -run.prev.dir[1]), run.prev))
+        return events
+
+    def _crossings(self, comp: list[_Run]) -> int:
+        """How many times lines sharing this component cross each other where
+        they turn off it (both directions are counted, consistently)."""
+        cost = 0
+        for a in comp:
+            for p, e, s, n in self._end_events(a):
+                pa = a.along(p)
+                for c in comp:
+                    if c.line == a.line:
+                        continue
+                    rel = _dot(_sub(c.lateral(), a.lateral()), s)
+                    # c carries straight on past the point where a turns off
+                    covers = c.lo - EPS <= pa <= c.hi + EPS
+                    beyond = (c.hi > pa + EPS) if (e[0] + e[1]) > 0 else (c.lo < pa - EPS)
+                    if covers and beyond:
+                        if rel > EPS:
+                            cost += 1
+                        continue
+                    for pc, ec, sc, nc in self._end_events(c):
+                        if pc != p or ec != e:
+                            continue
+                        if sc == (-s[0], -s[1]):
+                            # they split in opposite directions
+                            if rel > EPS:
+                                cost += 1
+                        elif sc == s:
+                            # they turn together: the outer one must stay outer
+                            out_here = _dot(_sub(a.lateral(), c.lateral()), (-s[0], -s[1]))
+                            out_there = _dot(_sub(n.lateral(), nc.lateral()), e)
+                            if out_here * out_there < -EPS:
+                                cost += 1
+        return cost
+
+    def _order_lanes(self, runs: list[_Run], comps: list[list[_Run]], conflicts: dict) -> None:
+        """Pick, per component, the line order whose lanes cross least. Each
+        component's cost depends on its neighbours' lanes, so sweep until stable."""
+        orders = []
+        for comp in comps:
+            order = tuple(sorted({r.line for r in comp}))
+            orders.append(order)
+            self._assign_lanes(comp, order, conflicts)
+
+        def touched(ci: int) -> list[int]:
+            ids = {ci}
+            for r in comps[ci]:
+                for nb in (r.prev, r.next):
+                    if nb is not None:
+                        ids.add(nb.comp)
+            return sorted(ids)
+
+        neighbours = [touched(ci) for ci in range(len(comps))]
+
+        def local_cost(ci: int) -> tuple:
+            lanes = sum(max(r.lane for r in comps[k]) for k in neighbours[ci])
+            return (sum(self._crossings(comps[k]) for k in neighbours[ci]), lanes)
+
+        for _ in range(MAX_ORDER_SWEEPS):
+            changed = False
+            for ci, comp in enumerate(comps):
+                if len(orders[ci]) < 2:
+                    continue
+                best_order = orders[ci]
+                best_cost = local_cost(ci)
+                for order in permutations(orders[ci]):
+                    if order == best_order:
+                        continue
+                    self._assign_lanes(comp, order, conflicts)
+                    cost = local_cost(ci)
+                    if cost < best_cost:
+                        best_order, best_cost = order, cost
+                if best_order != orders[ci]:
+                    orders[ci] = best_order
+                    changed = True
+                self._assign_lanes(comp, best_order, conflicts)
+            if not changed:
+                break
+
+    # ---------- geometry ----------
+
+    def _vertex_px(self, p: tuple, runs_here: list[_Run]) -> tuple:
+        x, y = self._get_cell_pos(p[0], p[1])
+        dx = dy = 0.0
+        for r in runs_here:
+            lx, ly = r.lateral()
+            if r.orient == "H":
+                dy = ly
+            else:
+                dx = lx
+        return (x + dx, y + dy)
+
+    def _station_shape(self, key: tuple, members: list[int], at: dict) -> dict:
+        """A rounded rectangle with corner radius r around the lanes of the
+        station's lines: its width spans the lanes running vertically through
+        the station, its height the lanes running horizontally. One line (or
+        one each way) gives a circle; n parallel lines give a 1 x n pill.
+        `at[line]` = (pixel point of that line at the station, runs touching it).
+        Returns {"x0", "x1", "y0", "y1", "r"}: the rectangle before rounding."""
+        here = [at[li] for li in members if li in at]
+        if not here:
+            cx, cy = self._get_cell_pos(key[0], key[1])
+            return {"x0": cx, "x1": cx, "y0": cy, "y1": cy, "r": STATION_R}
+
+        # a vertical track sets an x the station must cover; a horizontal one a y
+        xs = [p[0] for p, runs in here if any(r.orient == "V" for r in runs)]
+        ys = [p[1] for p, runs in here if any(r.orient == "H" for r in runs)]
+        if not xs:
+            xs = [sum(p[0] for p, _ in here) / len(here)]
+        if not ys:
+            ys = [sum(p[1] for p, _ in here) / len(here)]
+        return {"x0": min(xs), "x1": max(xs), "y0": min(ys), "y1": max(ys), "r": STATION_R}
 
     # ---------- drawing ----------
 
-    def _draw_run_path(self, dwg: svgwrite.Drawing, start_px: tuple, end_px: tuple, color: str, width: float):
-        if start_px == end_px:
-            return
-        dwg.add(dwg.line(
-            start=start_px,
-            end=end_px,
-            stroke=color,
-            stroke_width=width,
-        ))
+    def _line_path(self, verts_px: list[tuple], dirs: list[tuple], turns: list[float]) -> str:
+        """SVG path for a whole line: straight legs joined by circular 90deg
+        turns. dirs[k] is the direction of leg k; turns[k] is the nominal
+        radius at interior vertex k+1 (0 = square corner)."""
+        n = len(verts_px)
+        legs = [math.hypot(*_sub(verts_px[k + 1], verts_px[k])) for k in range(n - 1)]
 
-    def _draw_bevel(self, dwg: svgwrite.Drawing, corner: dict, color: str):
-        c = corner["point"]
-        d_in = corner["d_in"]
-        perp_in = corner["perp_in"]
-        o_in = corner["o_in"]
-        d_out = corner["d_out"]
-        perp_out = corner["perp_out"]
-        o_out = corner["o_out"]
+        def avail(leg: int, other_vertex: int) -> float:
+            # a leg is shared with the turn at its other end, unless that end
+            # is the line's terminus or a square corner
+            if other_vertex in (0, n - 1) or turns[other_vertex - 1] <= EPS:
+                return legs[leg]
+            return legs[leg] / 2.0
 
-        c_px = self._get_cell_pos(c.x, c.y)
-        r = BEVEL_PX
-
-        # incoming trim point
-        p_in = (c_px[0] - d_in[0] * r + perp_in[0] * o_in, c_px[1] - d_in[1] * r + perp_in[1] * o_in)
-        # outgoing trim point
-        p_out = (c_px[0] + d_out[0] * r + perp_out[0] * o_out, c_px[1] + d_out[1] * r + perp_out[1] * o_out)
-
-        # Control point for a quadratic bezier that is tangent to BOTH
-        # segments at p_in and p_out: it must lie on the line through p_in
-        # along d_in and on the line through p_out along d_out.
-        # Solve: p_in + lam*d_in = p_out + mu*d_out
-        #   lam = ((p_out - p_in) x d_out) / (d_in x d_out)
-        vx = p_out[0] - p_in[0]
-        vy = p_out[1] - p_in[1]
-        cross = d_in[0] * d_out[1] - d_in[1] * d_out[0]
-        if abs(cross) < 1e-9:
-            # Parallel segments — shouldn't happen at a real corner; fall back
-            # to the corner itself.
-            control = (c_px[0], c_px[1])
-        else:
-            lam = (vx * d_out[1] - vy * d_out[0]) / cross
-            control = (p_in[0] + lam * d_in[0], p_in[1] + lam * d_in[1])
-
-        # quadratic bezier M p_in Q control p_out
-        d_str = f"M {p_in[0]},{p_in[1]} Q {control[0]},{control[1]} {p_out[0]},{p_out[1]}"
-        dwg.add(dwg.path(
-            d=d_str,
-            fill="none",
-            stroke=color,
-            stroke_width=STROKE,
-        ))
-
-    def _draw_line_path(self, dwg: svgwrite.Drawing, line: Line, line_index: int, shared_map: dict,
-                        station_groups: dict, station_shapes: dict):
-        color = self._get_color(line_index)
-        pts = self._line_polyline(line)
-        if len(pts) < 2:
-            return
-
-        runs = self._line_runs(pts, line_index, shared_map)
-        if not runs:
-            return
-
-        # Build a set of station grid points for this line
-        line_station_points = set()
-        for v in line.stations:
-            line_station_points.add((v.location.x, v.location.y))
-
-        # Draw bevels first (so they sit under the run endpoints).
-        # Skip bevels at station corners — the line must not curve under the station.
-        for i in range(1, len(runs)):
-            corner = self._corner_info(runs, i)
-            corner_key = (corner["point"].x, corner["point"].y)
-            if corner_key in line_station_points:
+        radii = []
+        for k, r in enumerate(turns):
+            if r <= EPS:
+                radii.append(0.0)
                 continue
-            self._draw_bevel(dwg, corner, color)
+            radii.append(max(0.0, min(r, avail(k, k), avail(k + 1, k + 2))))
 
-        # Draw runs
-        for i, run in enumerate(runs):
-            dir_ = run["dir"]
-            perp = self._perp(dir_)
-            offset = run["offset"]
+        parts = [f"M {verts_px[0][0]:.3f},{verts_px[0][1]:.3f}"]
+        for k, r in enumerate(radii):
+            p = verts_px[k + 1]
+            d_in, d_out = dirs[k], dirs[k + 1]
+            if d_in == d_out:
+                continue  # a station part-way along a straight stretch
+            if r <= EPS:
+                parts.append(f"L {p[0]:.3f},{p[1]:.3f}")
+                continue
+            t_in = (p[0] - d_in[0] * r, p[1] - d_in[1] * r)
+            t_out = (p[0] + d_out[0] * r, p[1] + d_out[1] * r)
+            sweep = 1 if (d_in[0] * d_out[1] - d_in[1] * d_out[0]) > 0 else 0
+            parts.append(f"L {t_in[0]:.3f},{t_in[1]:.3f}")
+            parts.append(f"A {r:.3f},{r:.3f} 0 0 {sweep} {t_out[0]:.3f},{t_out[1]:.3f}")
+        parts.append(f"L {verts_px[-1][0]:.3f},{verts_px[-1][1]:.3f}")
+        return " ".join(parts)
 
-            start_key = (run["start"].x, run["start"].y)
-            end_key = (run["end"].x, run["end"].y)
-            start_is_station = start_key in line_station_points
-            end_is_station = end_key in line_station_points
+    def _turn_radius(self, r_in: _Run, r_out: _Run) -> float:
+        """Radius for a turn so lines turning together stay concentric: the
+        outer lane gets a wider arc, the inner one a tighter arc."""
+        d_in, d_out = r_in.dir, r_out.dir
+        outward_in = _dot(r_in.lateral(), (-d_out[0], -d_out[1]))
+        outward_out = _dot(r_out.lateral(), d_in)
+        return max(0.0, TURN_RADIUS + (outward_in + outward_out) / 2.0)
 
-            start_px = self._get_cell_pos(run["start"].x, run["start"].y)
-            end_px = self._get_cell_pos(run["end"].x, run["end"].y)
-
-            # Start trim
-            if run["has_start_corner"] and not start_is_station:
-                start_px = (start_px[0] + dir_[0] * BEVEL_PX + perp[0] * offset,
-                            start_px[1] + dir_[1] * BEVEL_PX + perp[1] * offset)
-            elif start_is_station:
-                shape = station_shapes.get(start_key, {"kind": "circle", "r": STATION_R})
-                trim = self._trim_distance(shape, dir_) + STATION_EDGE_PAD
-                start_px = (start_px[0] + dir_[0] * trim + perp[0] * offset,
-                            start_px[1] + dir_[1] * trim + perp[1] * offset)
-            else:
-                start_px = (start_px[0] + perp[0] * offset, start_px[1] + perp[1] * offset)
-
-            # End trim
-            if run["has_end_corner"] and not end_is_station:
-                end_px = (end_px[0] - dir_[0] * BEVEL_PX + perp[0] * offset,
-                          end_px[1] - dir_[1] * BEVEL_PX + perp[1] * offset)
-            elif end_is_station:
-                shape = station_shapes.get(end_key, {"kind": "circle", "r": STATION_R})
-                trim = self._trim_distance(shape, (-dir_[0], -dir_[1])) + STATION_EDGE_PAD
-                end_px = (end_px[0] - dir_[0] * trim + perp[0] * offset,
-                          end_px[1] - dir_[1] * trim + perp[1] * offset)
-            else:
-                end_px = (end_px[0] + perp[0] * offset, end_px[1] + perp[1] * offset)
-
-            self._draw_run_path(dwg, start_px, end_px, color, STROKE)
-
-    def _trim_distance(self, shape: dict, outward_dir: tuple) -> float:
-        """Distance from station center along outward_dir (grid coords) to the
-        station shape boundary. outward_dir may be grid or pixel-space (unit)."""
-        if shape["kind"] == "circle":
-            return shape["r"]
-        center = shape["center"]
-        axis = shape["axis"]
-        half_len = shape["half_len"]
+    def _draw_station(self, dwg: svgwrite.Drawing, shape: dict):
         r = shape["r"]
-        # convert grid-space direction to pixel-space (same unit scale, 1 cell = cell_px px)
-        d = (outward_dir[0], outward_dir[1])
-        return self._capsule_boundary_distance(center, axis, half_len, r, d)
-
-    def _draw_station(self, dwg: svgwrite.Drawing, key: tuple, shape: dict):
-        if shape["kind"] == "circle":
-            pos = self._get_cell_pos(key[0], key[1])
-            dwg.add(
-                dwg.circle(
-                    center=pos,
-                    r=shape["r"],
-                    fill="white",
-                    stroke="black",
-                    stroke_width=STATION_STROKE_W,
-                )
-            )
+        x0, x1, y0, y1 = shape["x0"], shape["x1"], shape["y0"], shape["y1"]
+        if x1 - x0 <= EPS and y1 - y0 <= EPS:
+            dwg.add(dwg.circle(center=(x0, y0), r=r, fill="white", stroke="black",
+                               stroke_width=STATION_STROKE_W))
             return
-
-        # capsule
-        axis = shape["axis"]
-        center = shape["center"]
-        half_len = shape["half_len"]
-        r = shape["r"]
-        ax, ay = axis
-        cx, cy = center
-        A = (cx - ax * half_len, cy - ay * half_len)
-        B = (cx + ax * half_len, cy + ay * half_len)
-
-        # path: semicircle cap at A, line to B, semicircle cap at B
-        # Build arc endpoints using perpendicular
-        px, py = -ay, ax
-        # A-cap: from B side going around A
-        pA1 = (A[0] + px * r, A[1] + py * r)
-        pA2 = (A[0] - px * r, A[1] - py * r)
-        pB1 = (B[0] + px * r, B[1] + py * r)
-        pB2 = (B[0] - px * r, B[1] - py * r)
-
-        d_str = (
-            f"M {pA1[0]},{pA1[1]}"
-            f" L {pB1[0]},{pB1[1]}"
-            f" A {r},{r} 0 0 0 {pB2[0]},{pB2[1]}"
-            f" L {pA2[0]},{pA2[1]}"
-            f" A {r},{r} 0 0 0 {pA1[0]},{pA1[1]}"
-            f" Z"
-        )
-        dwg.add(dwg.path(
-            d=d_str,
-            fill="white",
-            stroke="black",
-            stroke_width=STATION_STROKE_W,
-        ))
+        dwg.add(dwg.rect(insert=(x0 - r, y0 - r), size=(x1 - x0 + 2 * r, y1 - y0 + 2 * r),
+                         rx=r, ry=r, fill="white", stroke="black",
+                         stroke_width=STATION_STROKE_W))
 
     def draw_metro(self, lines: list[Line], filename: str = "graph.svg"):
         width = self.GRID_SIZE[0] * self.cell_px + 2 * self.PADDING
@@ -520,24 +441,77 @@ class Renderer:
             viewBox=f"0 0 {width} {height}",
         )
 
-        # Build shared-track map once
-        shared_map = self._build_shared_map(lines)
-
-        # Build station groups
         station_groups = self._station_groups(lines)
 
-        # Build touch dirs and capsule shapes
-        touch_dirs = self._station_touch_dirs(lines, shared_map)
-        station_shapes = {}
-        for key, group in station_groups.items():
-            station_shapes[key] = self._station_capsule(key, station_groups, touch_dirs, lines, shared_map)
-
-        # Draw lines first (so stations sit on top)
+        # structure: vertices, legs and straight runs per line
+        line_verts: list[list[tuple]] = []
+        line_runs: list[list[_Run]] = []
+        line_leg_run: list[list[int]] = []
+        all_runs: list[_Run] = []
         for i, line in enumerate(lines):
-            self._draw_line_path(dwg, line, i, shared_map, station_groups, station_shapes)
+            own = {(v.location.x, v.location.y) for v in line.stations}
+            verts = self._line_vertices(line, own)
+            runs, leg_run = self._build_runs(verts, i) if len(verts) >= 2 else ([], [])
+            line_verts.append(verts)
+            line_runs.append(runs)
+            line_leg_run.append(leg_run)
+            all_runs.extend(runs)
 
-        # Draw stations on top — one shape per location
-        for key, group in station_groups.items():
-            self._draw_station(dwg, key, station_shapes[key])
+        # one lane per straight run, ordered to avoid crossings
+        conflicts = self._conflicts(all_runs, station_groups)
+        comps = self._components(all_runs, conflicts)
+        self._order_lanes(all_runs, comps, conflicts)
+
+        # pixel position of every vertex of every line
+        line_px: list[list[tuple]] = []
+        for i, verts in enumerate(line_verts):
+            runs, leg_run = line_runs[i], line_leg_run[i]
+            pxs = []
+            for k, p in enumerate(verts):
+                here = []
+                if k > 0:
+                    here.append(runs[leg_run[k - 1]])
+                if k < len(leg_run):
+                    here.append(runs[leg_run[k]])
+                pxs.append(self._vertex_px(p, here))
+            line_px.append(pxs)
+
+        # station shapes, centred on the lanes that serve them
+        at_station: dict = {}
+        for i, verts in enumerate(line_verts):
+            runs, leg_run = line_runs[i], line_leg_run[i]
+            members = {(v.location.x, v.location.y) for v in lines[i].stations}
+            for k, p in enumerate(verts):
+                if p in members and i not in at_station.setdefault(p, {}):
+                    here = []
+                    if k > 0:
+                        here.append(runs[leg_run[k - 1]])
+                    if k < len(leg_run):
+                        here.append(runs[leg_run[k]])
+                    at_station[p][i] = (line_px[i][k], here)
+        shapes = {
+            key: self._station_shape(key, members, at_station.get(key, {}))
+            for key, members in station_groups.items()
+        }
+
+        # lines: one continuous path each, running underneath the stations.
+        # A turn at one of the line's own stations is a square corner, which
+        # the station hides; elsewhere turns are arcs.
+        for i, verts in enumerate(line_verts):
+            if len(verts) < 2:
+                continue
+            runs, leg_run, pxs = line_runs[i], line_leg_run[i], line_px[i]
+            own = {(v.location.x, v.location.y) for v in lines[i].stations}
+            dirs = [runs[leg_run[k]].dir for k in range(len(verts) - 1)]
+            turns = [0.0 if verts[k] in own
+                     else self._turn_radius(runs[leg_run[k - 1]], runs[leg_run[k]])
+                     for k in range(1, len(verts) - 1)]
+            d_str = self._line_path(pxs, dirs, turns)
+            dwg.add(dwg.path(d=d_str, fill="none", stroke=self._get_color(i),
+                             stroke_width=STROKE))
+
+        # stations on top, one shape per location
+        for key in station_groups:
+            self._draw_station(dwg, shapes[key])
 
         dwg.save()

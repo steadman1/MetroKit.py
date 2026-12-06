@@ -162,6 +162,32 @@ class MetroCoordinator:
             ordered.append(best)
             remaining.remove(best)
 
+        return self._untangle_order(ordered)
+
+    def _untangle_order(self, ordered: list[Vertex]) -> list[Vertex]:
+        """2-opt pass over the chain: reverse any stretch whose reversal makes
+        the chain cheaper. Greedy nearest-neighbour chains often double back
+        across themselves; removing those zig-zags removes most places where a
+        line would have to cross its own track. The first station stays first."""
+        n = len(ordered)
+        if n < 4:
+            return ordered
+        cost = lambda a, b: self._edge_cost(a.location, b.location)
+        improved = True
+        passes = 0
+        while improved and passes < 50:
+            improved = False
+            passes += 1
+            for i in range(1, n - 1):
+                for j in range(i + 1, n):
+                    before = cost(ordered[i - 1], ordered[i])
+                    after = cost(ordered[i - 1], ordered[j])
+                    if j + 1 < n:
+                        before += cost(ordered[j], ordered[j + 1])
+                        after += cost(ordered[i], ordered[j + 1])
+                    if after < before - 1e-9:
+                        ordered[i:j + 1] = reversed(ordered[i:j + 1])
+                        improved = True
         return ordered
 
     def _collect_line_edges(self, exclude_line: Line = None) -> list[Edge]:
@@ -186,7 +212,9 @@ class MetroCoordinator:
 
         other_edges = self._collect_line_edges(exclude_line=line)
 
-        pathfinder = MagnetismPathfinder(other_edges, own_edges, self.GRID_SIZE)
+        own_stations = [st.location for st in line.stations
+                        if st is not start_station and st is not end_station]
+        pathfinder = MagnetismPathfinder(other_edges, own_edges, self.GRID_SIZE, own_stations)
         path_points = pathfinder.find_path(start_station.location, end_station.location, magnetism)
         new_edges, new_corners = MagnetismPathfinder.process_path_into_segment_data(path_points)
 
@@ -221,7 +249,26 @@ class MetroCoordinator:
         # Connect lines together (direct + indirect), ignoring already-connected stations.
         self._connect_subgraphs(magnetism)
 
+        # A line that runs through a station stops there.
+        self._adopt_passed_stations()
+
         return
+
+    def _adopt_passed_stations(self):
+        """Add to each line every station its track passes through but that
+        it doesn't yet serve, so it visits that station instead of running
+        past it."""
+        by_location = {(int(st.location.x), int(st.location.y)): st for st in self.stations}
+        for line in self.lines:
+            served = {id(st) for st in line.stations}
+            for seg in line.segments:
+                for edge in seg.edges:
+                    for key in edge.rasterize_unit_segments():
+                        for cell in key:
+                            st = by_location.get(cell)
+                            if st is not None and id(st) not in served:
+                                line.stations.append(st)
+                                served.add(id(st))
 
     def _connect_subgraphs(self, magnetism: float):
         """Ensure all lines are connected into a single graph.

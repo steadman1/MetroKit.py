@@ -1,5 +1,5 @@
 import heapq
-from typing import Set, Tuple, List, Dict
+from typing import Set, Tuple, List
 import os
 import sys
 
@@ -19,32 +19,35 @@ class MagnetismPathfinder:
                           to incentivize overlapping existing tracks
       - Empty edge      -> base cost
 
-    Perpendicular self-crossings (a new edge crossing an existing own-line edge)
-    are penalized via a per-node direction check.
+    Stepping onto any cell the line already uses (crossing it, touching it or
+    retracing it) costs SELF_TOUCH_PENALTY extra, so the search will take a
+    detour of up to that many cells to keep the line from meeting itself.
     """
 
-    def __init__(self, other_edges: List[Edge], own_edges: List[Edge], grid_size: Tuple[int, int]):
+    SELF_TOUCH_PENALTY = 30.0
+
+    def __init__(self, other_edges: List[Edge], own_edges: List[Edge], grid_size: Tuple[int, int],
+                 own_stations: List[Point] = ()):
         self.width, self.height = grid_size
 
         # Unit-segment keys (sorted tuple of two points)
         self.other_segments: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
         self.own_segments: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
-        # Perpendicular self-crossing detection: node -> set of (dx, dy) directions
-        # of own-line edges passing through that node.
-        self.own_node_dirs: Dict[Tuple[int, int], Set[Tuple[int, int]]] = {}
+        # Grid cells the line already passes through.
+        self.own_nodes: Set[Tuple[int, int]] = set()
 
         self._rasterize(other_edges, self.other_segments, None)
-        self._rasterize(own_edges, self.own_segments, self.own_node_dirs)
+        self._rasterize(own_edges, self.own_segments, self.own_nodes)
+        # The line's other stations count too, even before they are connected,
+        # so a segment doesn't run through a station the line visits later.
+        self.own_nodes.update((int(p.x), int(p.y)) for p in own_stations)
 
-    def _rasterize(self, edges: List[Edge], target: Set, node_dirs: Dict = None):
+    def _rasterize(self, edges: List[Edge], target: Set, nodes: Set = None):
         for edge in edges:
             for key in edge.rasterize_unit_segments():
                 target.add(key)
-                if node_dirs is not None:
-                    dx = 1 if key[1][0] > key[0][0] else (-1 if key[1][0] < key[0][0] else 0)
-                    dy = 1 if key[1][1] > key[0][1] else (-1 if key[1][1] < key[0][1] else 0)
-                    for node in (key[0], key[1]):
-                        node_dirs.setdefault(node, set()).add((dx, dy))
+                if nodes is not None:
+                    nodes.update(key)
 
     def _heuristic(self, a: Tuple[int, int], b: Tuple[int, int]) -> float:
         return abs(a[0] - b[0]) + abs(a[1] - b[1])
@@ -65,7 +68,6 @@ class MagnetismPathfinder:
         # Overlap discount: M=1 => cost 0.06 (heavily preferred); M=0 => 1.0
         overlap_cost = base_cost * (1.0 - (magnetism_factor * 0.94))
         own_cost = base_cost * 9.0          # avoid own-line edges (no branching/looping)
-        cross_penalty = 5.0                  # perpendicular self-crossing penalty
 
         while open_set:
             f, g, current, path = heapq.heappop(open_set)
@@ -100,15 +102,9 @@ class MagnetismPathfinder:
                 else:
                     step_cost = base_cost
 
-                # Penalize perpendicular self-crossing: moving through a node
-                # where an existing own-line edge passes in a different direction.
-                dx_step = nx - current[0]
-                dy_step = ny - current[1]
-                if next_node in self.own_node_dirs:
-                    own_dirs = self.own_node_dirs[next_node]
-                    step_dir = (dx_step, dy_step)
-                    if step_dir not in own_dirs:
-                        step_cost += cross_penalty
+                # Keep the line from crossing, touching or retracing itself.
+                if next_node in self.own_nodes and next_node != target_node:
+                    step_cost += self.SELF_TOUCH_PENALTY
 
                 new_g = g + step_cost
                 new_f = new_g + self._heuristic(next_node, target_node)
