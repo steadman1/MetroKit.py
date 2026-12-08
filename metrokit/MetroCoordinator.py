@@ -1,16 +1,11 @@
-import os
-import sys
 from math import sin
 from random import sample, choice
 
-absolute_path = os.path.abspath(os.path.join(os.path.dirname(__file__)))
-sys.path.append(absolute_path)
-
-from Edge import Edge
-from Vertex import Vertex, VertexType
-from Lines import Line, Segment
-from Point import Point
-from MagnetismPathfinder import MagnetismPathfinder
+from .Edge import Edge
+from .Vertex import Vertex, VertexType
+from .Lines import Line, Segment
+from .Point import Point
+from .MagnetismPathfinder import MagnetismPathfinder
 
 # create stations given (or not given) location
 # ^ use PCA or MDS to place points given a similarity vector
@@ -226,6 +221,26 @@ class MetroCoordinator:
         seg = Segment.from_chain(new_edges, vertices)
         line.add_segment(seg)
         return seg
+
+    def route_lines(self, station_orders: list[list[Vertex]], magnetism: float,
+                    colors: list = None, names: list = None) -> list[Line]:
+        """Build lines that visit the given stations in the given order.
+
+        Unlike populate_lines, nothing is chosen for you: each list in
+        station_orders becomes one line, routed stop to stop. Lines are routed
+        in order, so later ones see (and, with magnetism, ride) the tracks of
+        earlier ones. colors and names, if given, are set on the lines.
+        """
+        self.lines = []
+        for i, ordered in enumerate(station_orders):
+            line = Line(ordered,
+                        color=colors[i] if colors else None,
+                        name=names[i] if names else None)
+            # published before routing so later lines see its edges as "other" edges
+            self.lines.append(line)
+            for a, b in zip(ordered, ordered[1:]):
+                self._add_segment_to_line(line, a, b, magnetism)
+        return self.lines
 
     def populate_lines(self, magnetism: float):
         clusters: list[list[Vertex]] = self._get_clusters(self.stations, self.LINE_COUNT)

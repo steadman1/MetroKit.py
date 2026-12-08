@@ -1,5 +1,4 @@
 from enum import Enum, auto
-from tkinter.constants import TRUE
 
 class Direction(Enum):
     UNKNOWN = auto()
