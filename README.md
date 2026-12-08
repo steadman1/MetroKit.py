@@ -1,3 +1,5 @@
+<img src="assets/icon.png" alt="MetroKit icon" width="128" height="128">
+
 # MetroKit Python MVP
 
 A personal project to build aesthetically pleasing graph structures with a Metro graphic design theme.
