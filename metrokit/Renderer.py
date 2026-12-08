@@ -26,7 +26,7 @@ STROKE = 5.0
 TURN_RADIUS = 12.0        # radius of a turn on the centre lane (px); 0 = sharp corners
 OFFSET_STEP_FACTOR = 1.0  # spacing between side-by-side lanes, as a multiple of STROKE (1.0 = touching)
 STATION_R = 6.0           # every station (circle or capsule) is 2 * STATION_R wide
-STATION_STROKE_W = 2.5
+STATION_STROKE_W = 3.0
 MAX_ORDER_SWEEPS = 8      # passes of the lane-order search
 PILL_SNAP = 0.5           # lanes running along a capsule this far out of line (in lane widths) still get a 1 x n capsule
 TURN_SLACK = STATION_R - STROKE / 2.0  # how far a line turning or ending along a capsule may sit off its centre (px): still fully hidden
