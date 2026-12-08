@@ -1,12 +1,7 @@
-import os
-import sys
 from math import sqrt, atan2
 
-absolute_path = os.path.abspath(os.path.join(os.path.dirname(__file__)))
-sys.path.append(absolute_path)
-
-from Direction import Direction
-from Point import Point
+from .Direction import Direction
+from .Point import Point
 
 # a single edge between two vertices
 class Edge:
@@ -60,7 +55,7 @@ class Edge:
     def rasterize_unit_segments(self):
         """Yield unit-segment keys (sorted tuple of two points) along the edge.
 
-        Assumes grid-aligned (Manhattan) edges. Each key is ((x1, y1), (x2, y2)) with points sorted.
+        Assumes grid-aligned edges: horizontal, vertical or 45deg diagonal. Each key is ((x1, y1), (x2, y2)) with points sorted.
         """
         x1, y1 = int(self.start.x), int(self.start.y)
         x2, y2 = int(self.end.x), int(self.end.y)

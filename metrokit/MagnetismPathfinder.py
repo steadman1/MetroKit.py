@@ -1,14 +1,10 @@
 import heapq
+from math import sqrt
 from typing import Set, Tuple, List
-import os
-import sys
 
-absolute_path = os.path.abspath(os.path.join(os.path.dirname(__file__)))
-sys.path.append(absolute_path)
-
-from Point import Point
-from Edge import Edge
-from Vertex import Vertex, VertexType
+from .Point import Point
+from .Edge import Edge
+from .Vertex import Vertex, VertexType
 
 class MagnetismPathfinder:
     """A* pathfinder that understands shared tracks.
@@ -19,12 +15,33 @@ class MagnetismPathfinder:
                           to incentivize overlapping existing tracks
       - Empty edge      -> base cost
 
+    Steps go in 8 directions (horizontal, vertical and 45deg diagonal); a
+    diagonal step costs sqrt(2) times as much, and bends cost a little extra.
+    Diagonal steps also pay DIAGONAL_PENALTY unless they run straight along
+    the 45deg line between two diagonally aligned stations.
+
     Stepping onto any cell the line already uses (crossing it, touching it or
     retracing it) costs SELF_TOUCH_PENALTY extra, so the search will take a
     detour of up to that many cells to keep the line from meeting itself.
     """
 
     SELF_TOUCH_PENALTY = 30.0
+
+    # Lines may run horizontally, vertically or at 45deg. A diagonal step is
+    # sqrt(2) long, so it costs that much more than a straight one.
+    DIRECTIONS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+    DIAGONAL_LENGTH = sqrt(2)
+
+    # Bends cost extra so paths don't zig-zag between straight and diagonal
+    # steps. A turn sharper than 90deg (a 45deg hairpin) is never taken.
+    BEND_45_PENALTY = 0.5
+    BEND_90_PENALTY = 1.0
+
+    # Diagonal track is (almost) only for stations that line up diagonally.
+    # Every diagonal step pays this extra, except along the straight 45deg
+    # line between two such stations, so other paths go diagonal only when
+    # there is no reasonable horizontal/vertical route.
+    DIAGONAL_PENALTY = 4.0
 
     def __init__(self, other_edges: List[Edge], own_edges: List[Edge], grid_size: Tuple[int, int],
                  own_stations: List[Point] = ()):
@@ -50,10 +67,20 @@ class MagnetismPathfinder:
                     nodes.update(key)
 
     def _heuristic(self, a: Tuple[int, int], b: Tuple[int, int]) -> float:
-        return abs(a[0] - b[0]) + abs(a[1] - b[1])
+        # Octile distance: diagonal steps first, then straight ones.
+        dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
+        return max(dx, dy) + (self.DIAGONAL_LENGTH - 1) * min(dx, dy)
+
+    @staticmethod
+    def _bend(d1: Tuple[int, int], d2: Tuple[int, int]) -> int:
+        """Angle between two step directions, in multiples of 45deg (0-4)."""
+        i = MagnetismPathfinder.DIRECTIONS.index(d1)
+        j = MagnetismPathfinder.DIRECTIONS.index(d2)
+        k = abs(i - j) % 8
+        return min(k, 8 - k)
 
     def find_path(self, start: Point, end: Point, magnetism_factor: float) -> List[Point]:
-        """A* search.
+        """A* search over grid points, stepping in any of 8 directions.
 
         magnetism_factor in [0, 1]: higher => stronger discount for overlapping
         other lines' tracks (the path prefers riding shared tracks).
@@ -61,8 +88,23 @@ class MagnetismPathfinder:
         start_node = (int(start.x), int(start.y))
         target_node = (int(end.x), int(end.y))
 
-        open_set = [(0.0, 0.0, start_node, [Point(start_node[0], start_node[1])])]
-        visited: Set[Tuple[int, int]] = set()
+        # If the two stations sit on a common 45deg line, steps along that
+        # line are diagonal steps without the penalty.
+        span_x = target_node[0] - start_node[0]
+        span_y = target_node[1] - start_node[1]
+        inline_dir = None
+        if span_x != 0 and abs(span_x) == abs(span_y):
+            inline_dir = ((span_x > 0) - (span_x < 0), (span_y > 0) - (span_y < 0))
+
+        def on_inline(node: Tuple[int, int]) -> bool:
+            return ((node[0] - start_node[0]) * inline_dir[1]
+                    == (node[1] - start_node[1]) * inline_dir[0])
+
+        # Search state is (grid point, direction of the step that reached it),
+        # so bends can be priced.
+        start_state = (start_node, None)
+        open_set = [(0.0, 0.0, start_state, [Point(start_node[0], start_node[1])])]
+        visited: Set = set()
 
         base_cost = 1.0
         # Overlap discount: M=1 => cost 0.06 (heavily preferred); M=0 => 1.0
@@ -70,29 +112,30 @@ class MagnetismPathfinder:
         own_cost = base_cost * 9.0          # avoid own-line edges (no branching/looping)
 
         while open_set:
-            f, g, current, path = heapq.heappop(open_set)
+            f, g, state, path = heapq.heappop(open_set)
+            current, last_dir = state
 
             if current == target_node:
                 return path
 
-            if current in visited:
+            if state in visited:
                 continue
-            visited.add(current)
+            visited.add(state)
 
-            neighbors = [
-                (current[0], current[1] - 1),
-                (current[0], current[1] + 1),
-                (current[0] - 1, current[1]),
-                (current[0] + 1, current[1]),
-            ]
+            for step in self.DIRECTIONS:
+                bend = 0 if last_dir is None else self._bend(last_dir, step)
+                if bend > 2:
+                    continue  # no hairpins
 
-            for next_node in neighbors:
-                nx, ny = next_node
+                nx, ny = current[0] + step[0], current[1] + step[1]
+                next_node = (nx, ny)
                 if nx < 0 or ny < 0 or nx >= self.width or ny >= self.height:
                     continue
-                if next_node in visited:
+                next_state = (next_node, step)
+                if next_state in visited:
                     continue
 
+                diagonal = step[0] != 0 and step[1] != 0
                 segment_key = tuple(sorted((current, next_node)))
 
                 if segment_key in self.own_segments:
@@ -101,15 +144,29 @@ class MagnetismPathfinder:
                     step_cost = overlap_cost
                 else:
                     step_cost = base_cost
+                if diagonal:
+                    step_cost *= self.DIAGONAL_LENGTH
+                    if not (step == inline_dir and on_inline(current)):
+                        step_cost += self.DIAGONAL_PENALTY
 
                 # Keep the line from crossing, touching or retracing itself.
                 if next_node in self.own_nodes and next_node != target_node:
                     step_cost += self.SELF_TOUCH_PENALTY
+                # Two diagonals through the same cell cross between grid points.
+                if diagonal:
+                    crossing = tuple(sorted(((nx, current[1]), (current[0], ny))))
+                    if crossing in self.own_segments:
+                        step_cost += self.SELF_TOUCH_PENALTY
+
+                if bend == 1:
+                    step_cost += self.BEND_45_PENALTY
+                elif bend == 2:
+                    step_cost += self.BEND_90_PENALTY
 
                 new_g = g + step_cost
                 new_f = new_g + self._heuristic(next_node, target_node)
                 new_path = path + [Point(nx, ny)]
-                heapq.heappush(open_set, (new_f, new_g, next_node, new_path))
+                heapq.heappush(open_set, (new_f, new_g, next_state, new_path))
 
         return [start, end]
 

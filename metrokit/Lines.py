@@ -1,15 +1,10 @@
-import os
-import sys
 import math
 from typing import Optional
 
-absolute_path = os.path.abspath(os.path.join(os.path.dirname(__file__)))
-sys.path.append(absolute_path)
-
-from Edge import Edge
-from Point import Point
-from Direction import Direction
-from Vertex import Vertex, VertexType
+from .Edge import Edge
+from .Point import Point
+from .Direction import Direction
+from .Vertex import Vertex, VertexType
 
 # a chain of edges and vertices (that are not stations !!) between two stations
 class Segment:
@@ -121,9 +116,13 @@ class Segment:
 
 # a metro line with stations and segments
 class Line:
-    def __init__(self, stations: list['Vertex']) -> None:
+    def __init__(self, stations: list['Vertex'], color: Optional[str] = None,
+                 name: Optional[str] = None) -> None:
         self.stations: list['Vertex'] = list(stations)
         self.segments: list[Segment] = []
+        # drawn in this colour; None picks the next one from the renderer's palette
+        self.color: Optional[str] = color
+        self.name: Optional[str] = name
 
     def add_segment(self, segment: Segment):
         self.segments.append(segment)

@@ -1,7 +1,7 @@
-from Classes.MetroCoordinator import MetroCoordinator
-from Classes.Point import Point
-from Classes.Renderer import Renderer
-from Classes.Vertex import Vertex, VertexType
+from metrokit.MetroCoordinator import MetroCoordinator
+from metrokit.Point import Point
+from metrokit.Renderer import Renderer
+from metrokit.Vertex import Vertex, VertexType
 
 from random import seed, sample
 
