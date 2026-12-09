@@ -42,6 +42,8 @@ m.set_line_color("Blue", "#2752a4")
 m.remove_line("Blue")
 m.magnetism = 0.0                             # 0..1: how strongly lines share track
 m.min_segment_length = 3                      # no straight stretch shorter than 3 grid steps before a bend
+m.avoid_other_stations = False                # draw lines straight under stations they skip (default: bend around them)
+m.station_dots = True                         # a dot inside each station for every line that stops there
 
 m.save("map.json")                            # the map itself, to edit later
 m = metrokit.MetroMap.load("map.json")

@@ -34,8 +34,10 @@ LINES = [  # (name, colour, stops in order)
 
 
 def build(magnetism: float = 1.0) -> metrokit.MetroMap:
+    # Line 15 runs through Hoogkerk without stopping; drawn straight under it,
+    # Hoogkerk becomes a corner junction of the two bundles.
     m = metrokit.MetroMap(grid_size=(7 * SCALE + 2 * PAD + 1, 8 * SCALE + 2 * PAD + 1),
-                          magnetism=magnetism)
+                          magnetism=magnetism, avoid_other_stations=False)
     for name, (col, row) in DIAGRAM.items():
         m.add_station(name, (col * SCALE + PAD, row * SCALE + PAD))
     for name, color, stops in LINES:
