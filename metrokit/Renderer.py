@@ -35,9 +35,6 @@ TURN_SLACK = max(0.0, STATION_R - STROKE / 2.0)  # how far a line turning or end
 # stops there, on that line's lane where there is room.
 STATION_DOTS = False
 STATION_DOT_R = 2.5       # never more than fits inside the station's outline
-# A box-shaped station's dots are this many times bigger, and its outline
-# grows with them, keeping the same space round a dot as in a circle or capsule.
-STATION_BOX_DOT_SCALE = 1.5
 STATION_DOT_GAP = 1.5     # px between neighbouring dots; a station grows to make room
 # With OFFSET_STEP_FACTOR above 1, side-by-side lines leave gaps. Each line is
 # then drawn over a casing of this colour (the paper's) that reaches one gap
@@ -1038,15 +1035,13 @@ class Renderer:
         through) can sit anywhere along it, and takes the free crossing
         nearest the side it leaves by. Lanes closer than a dot and
         STATION_DOT_GAP are spread apart, and the outline stretched to hold
-        them. The dots are STATION_BOX_DOT_SCALE times the usual size, and
-        the outline's radius grows by as much as theirs, so a dot in a corner
-        has the same space round it as the dot of a circle or capsule
-        (`shape` is changed in place). Returns [(colour, centre, radius)],
-        or None if the dots can't each have a crossing."""
+        them (`shape` is changed in place). Dots and outline are the size
+        they are in a circle or capsule, so a dot in a corner has the same
+        space round it as theirs. Returns [(colour, centre, radius)], or
+        None if the dots can't each have a crossing."""
         e1, e2 = shape["e1"], shape["e2"]
         frame = next((f for f in self.FRAMES.values() if f[0] == e1), None)
-        usual = min(STATION_DOT_R, max(0.0, shape["r"] - STATION_STROKE_W / 2.0))
-        dot_r = usual * max(1.0, STATION_BOX_DOT_SCALE)
+        dot_r = min(STATION_DOT_R, max(0.0, shape["r"] - STATION_STROKE_W / 2.0))
         if frame is None or dot_r <= EPS or not entries:
             return None
         lows = (shape["a0"], shape["b0"])
@@ -1112,7 +1107,6 @@ class Renderer:
                 grid[ax] = [middle + pitch * (j - (len(values) - 1) / 2.0) for j in range(len(values))]
                 shape[lo_key] = min(shape[lo_key], grid[ax][0])
                 shape[hi_key] = max(shape[hi_key], grid[ax][-1])
-        shape["r"] += dot_r - usual
         out = []
         for k, (colour, _, _) in enumerate(entries):
             a, b = grid[0][best[1][k][0]], grid[1][best[1][k][1]]
