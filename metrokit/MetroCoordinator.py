@@ -18,13 +18,17 @@ class MetroCoordinator:
         self,
         stations: list[Vertex],
         GRID_SIZE: tuple[int, int],
-        LINE_COUNT: int = 6
+        LINE_COUNT: int = 6,
+        MIN_SEGMENT_LENGTH: int | None = None
     ) -> None:
         self.stations: list[Vertex] = stations
         self.lines: list[Line] = []
 
         self.GRID_SIZE = GRID_SIZE
         self.LINE_COUNT = LINE_COUNT
+        # shortest straight stretch between bends, in grid steps;
+        # None: MagnetismPathfinder.MIN_SEGMENT_LENGTH
+        self.MIN_SEGMENT_LENGTH = MIN_SEGMENT_LENGTH
 
     @classmethod
     def from_lines(
@@ -209,7 +213,8 @@ class MetroCoordinator:
 
         own_stations = [st.location for st in line.stations
                         if st is not start_station and st is not end_station]
-        pathfinder = MagnetismPathfinder(other_edges, own_edges, self.GRID_SIZE, own_stations)
+        pathfinder = MagnetismPathfinder(other_edges, own_edges, self.GRID_SIZE, own_stations,
+                                         min_segment_length=self.MIN_SEGMENT_LENGTH)
         path_points = pathfinder.find_path(start_station.location, end_station.location, magnetism)
         new_edges, new_corners = MagnetismPathfinder.process_path_into_segment_data(path_points)
 

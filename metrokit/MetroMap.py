@@ -38,13 +38,17 @@ class MetroMap:
     grid_size  -- (width, height) in grid cells; positions run 0..width-1, 0..height-1
     cell_size  -- size of a grid step in the SVG; one step is cell_size / 2 px
     magnetism  -- 0..1, how strongly lines are drawn to share existing track
+    min_segment_length -- the shortest straight stretch of track between two
+                  bends (or a station and a bend), in grid steps; 1 allows any.
+                  Stations too close to keep to it are joined as if it were 1.
     """
 
     def __init__(self, grid_size: Position = (16, 16), cell_size: int = 60,
-                 magnetism: float = 1.0) -> None:
+                 magnetism: float = 1.0, min_segment_length: int = 1) -> None:
         self._grid_size: Position = (int(grid_size[0]), int(grid_size[1]))
         self._cell_size = cell_size
         self._magnetism = float(magnetism)
+        self._min_segment_length = self._check_min_segment(min_segment_length)
         self._stations: dict[str, Position] = {}
         self._lines: dict[str, dict] = {}  # name -> {"stations": [...], "color": str | None}
         # lines exactly as generate() built them, drawn until the first edit
@@ -79,6 +83,15 @@ class MetroMap:
     @magnetism.setter
     def magnetism(self, value: float) -> None:
         self._magnetism = float(value)
+        self._edited()
+
+    @property
+    def min_segment_length(self) -> int:
+        return self._min_segment_length
+
+    @min_segment_length.setter
+    def min_segment_length(self, value: int) -> None:
+        self._min_segment_length = self._check_min_segment(value)
         self._edited()
 
     # ---------- stations ----------
@@ -201,7 +214,8 @@ class MetroMap:
         vertices = {name: Vertex(VertexType.STATION, Point(x, y))
                     for name, (x, y) in self._stations.items()}
         coordinator = MetroCoordinator(list(vertices.values()), GRID_SIZE=self._grid_size,
-                                       LINE_COUNT=len(self._lines))
+                                       LINE_COUNT=len(self._lines),
+                                       MIN_SEGMENT_LENGTH=self._min_segment_length)
         return coordinator.route_lines(
             [[vertices[s] for s in spec["stations"]] for spec in self._lines.values()],
             self._magnetism,
@@ -231,6 +245,7 @@ class MetroMap:
             "grid_size": list(self._grid_size),
             "cell_size": self._cell_size,
             "magnetism": self._magnetism,
+            "min_segment_length": self._min_segment_length,
             "stations": {name: list(pos) for name, pos in self._stations.items()},
             "lines": [{"name": name, "stations": list(spec["stations"]), "color": spec["color"]}
                       for name, spec in self._lines.items()],
@@ -239,7 +254,8 @@ class MetroMap:
     @classmethod
     def from_dict(cls, data: dict) -> "MetroMap":
         m = cls(grid_size=tuple(data["grid_size"]), cell_size=data.get("cell_size", 60),
-                magnetism=data.get("magnetism", 1.0))
+                magnetism=data.get("magnetism", 1.0),
+                min_segment_length=data.get("min_segment_length", 1))
         for name, pos in data["stations"].items():
             m.add_station(name, tuple(pos))
         for line in data["lines"]:
@@ -262,7 +278,7 @@ class MetroMap:
     @classmethod
     def generate(cls, stations: Union[dict[str, Position], Iterable[Position]], line_count: int,
                  grid_size: Position = (16, 16), cell_size: int = 60, magnetism: float = 1.0,
-                 seed: Optional[int] = None) -> "MetroMap":
+                 seed: Optional[int] = None, min_segment_length: int = 1) -> "MetroMap":
         """Let MetroKit design the lines: group the stations into line_count
         lines (k-means), chain each group, connect the lines into one network
         and route everything.
@@ -274,7 +290,8 @@ class MetroMap:
         re-routes the lines from their stops."""
         if not isinstance(stations, dict):
             stations = {f"S{i + 1}": tuple(pos) for i, pos in enumerate(stations)}
-        m = cls(grid_size=grid_size, cell_size=cell_size, magnetism=magnetism)
+        m = cls(grid_size=grid_size, cell_size=cell_size, magnetism=magnetism,
+                min_segment_length=min_segment_length)
         for name, pos in stations.items():
             m.add_station(name, pos)
 
@@ -284,7 +301,8 @@ class MetroMap:
         if seed is not None:
             random.seed(seed)
         coordinator = MetroCoordinator(list(vertices.values()), GRID_SIZE=m._grid_size,
-                                       LINE_COUNT=line_count)
+                                       LINE_COUNT=line_count,
+                                       MIN_SEGMENT_LENGTH=m._min_segment_length)
         coordinator.populate_lines(m._magnetism)
 
         for i, line in enumerate(coordinator.lines):
@@ -298,6 +316,12 @@ class MetroMap:
 
     def _edited(self) -> None:
         self._frozen = None
+
+    @staticmethod
+    def _check_min_segment(value: int) -> int:
+        if int(value) != value or value < 1:
+            raise ValueError(f"min_segment_length must be a whole number of grid steps, 1 or more (got {value!r})")
+        return int(value)
 
     def _position(self, name: str, position: Position, ignore: Optional[str] = None) -> Position:
         position = (int(position[0]), int(position[1]))

@@ -1,6 +1,6 @@
 import heapq
 from math import sqrt
-from typing import Set, Tuple, List
+from typing import List, Optional, Set, Tuple
 
 from .Point import Point
 from .Edge import Edge
@@ -23,6 +23,9 @@ class MagnetismPathfinder:
     Stepping onto any cell the line already uses (crossing it, touching it or
     retracing it) costs SELF_TOUCH_PENALTY extra, so the search will take a
     detour of up to that many cells to keep the line from meeting itself.
+
+    Every straight stretch of track between bends is at least
+    MIN_SEGMENT_LENGTH grid steps long (see below).
     """
 
     SELF_TOUCH_PENALTY = 30.0
@@ -43,9 +46,23 @@ class MagnetismPathfinder:
     # there is no reasonable horizontal/vertical route.
     DIAGONAL_PENALTY = 4.0
 
+    # The fewest grid steps a straight stretch of track may run before it
+    # bends: counted from a station to the first bend, between two bends, and
+    # from the last bend to the next station. A diagonal step counts as one.
+    # 1 allows any length. A path with no bend at all is always allowed.
+    MIN_SEGMENT_LENGTH = 1
+    # Stations too close together (say one cell apart sideways) can only keep
+    # to MIN_SEGMENT_LENGTH by looping around. None forces the rule anyway.
+    # A number lets a path cost at most that much more (about one grid step
+    # each) than the best path without the rule; past that, that one
+    # connection is found as if MIN_SEGMENT_LENGTH were 1.
+    MIN_SEGMENT_DETOUR: Optional[float] = None
+
     def __init__(self, other_edges: List[Edge], own_edges: List[Edge], grid_size: Tuple[int, int],
-                 own_stations: List[Point] = ()):
+                 own_stations: List[Point] = (), min_segment_length: Optional[int] = None):
         self.width, self.height = grid_size
+        # None: use the class setting at search time
+        self.min_segment_length = min_segment_length
 
         # Unit-segment keys (sorted tuple of two points)
         self.other_segments: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
@@ -85,6 +102,24 @@ class MagnetismPathfinder:
         magnetism_factor in [0, 1]: higher => stronger discount for overlapping
         other lines' tracks (the path prefers riding shared tracks).
         """
+        min_run = self.min_segment_length
+        if min_run is None:
+            min_run = self.MIN_SEGMENT_LENGTH
+        min_run = max(1, int(min_run))
+        free = self._search(start, end, magnetism_factor, 1)
+        if min_run > 1:
+            budget = (None if free is None or self.MIN_SEGMENT_DETOUR is None
+                      else free[1] + self.MIN_SEGMENT_DETOUR)
+            kept = self._search(start, end, magnetism_factor, min_run, budget)
+            if kept is not None and (budget is None or kept[1] <= budget + 1e-9):
+                return kept[0]
+        return free[0] if free is not None else [start, end]
+
+    def _search(self, start: Point, end: Point, magnetism_factor: float, min_run: int,
+                max_cost: Optional[float] = None) -> Optional[Tuple[List[Point], float]]:
+        """A* with every straight stretch at least min_run steps.
+
+        Returns (path, cost), or None if no such path costs at most max_cost."""
         start_node = (int(start.x), int(start.y))
         target_node = (int(end.x), int(end.y))
 
@@ -100,9 +135,11 @@ class MagnetismPathfinder:
             return ((node[0] - start_node[0]) * inline_dir[1]
                     == (node[1] - start_node[1]) * inline_dir[0])
 
-        # Search state is (grid point, direction of the step that reached it),
-        # so bends can be priced.
-        start_state = (start_node, None)
+        # Search state is (grid point, direction of the step that reached it,
+        # steps taken in that direction so far (capped at min_run), whether
+        # the path has bent yet), so bends can be priced and short stretches
+        # refused.
+        start_state = (start_node, None, 0, False)
         open_set = [(0.0, 0.0, start_state, [Point(start_node[0], start_node[1])])]
         visited: Set = set()
 
@@ -113,10 +150,15 @@ class MagnetismPathfinder:
 
         while open_set:
             f, g, state, path = heapq.heappop(open_set)
-            current, last_dir = state
+            current, last_dir, run, bent = state
+            if max_cost is not None and g > max_cost + 1e-9:
+                continue  # already over budget
 
             if current == target_node:
-                return path
+                if run >= min_run or not bent:
+                    return path, g
+                continue  # last stretch too short; never run through the target
+
 
             if state in visited:
                 continue
@@ -126,12 +168,16 @@ class MagnetismPathfinder:
                 bend = 0 if last_dir is None else self._bend(last_dir, step)
                 if bend > 2:
                     continue  # no hairpins
+                if bend and run < min_run:
+                    continue  # this stretch is still too short to bend
 
                 nx, ny = current[0] + step[0], current[1] + step[1]
                 next_node = (nx, ny)
                 if nx < 0 or ny < 0 or nx >= self.width or ny >= self.height:
                     continue
-                next_state = (next_node, step)
+                next_state = (next_node, step,
+                              min(run + 1, min_run) if bend == 0 and last_dir is not None else 1,
+                              min_run > 1 and (bent or bend > 0))
                 if next_state in visited:
                     continue
 
@@ -168,7 +214,7 @@ class MagnetismPathfinder:
                 new_path = path + [Point(nx, ny)]
                 heapq.heappush(open_set, (new_f, new_g, next_state, new_path))
 
-        return [start, end]
+        return None
 
     @staticmethod
     def points_to_edges(path: List[Point]) -> List[Edge]:
