@@ -23,6 +23,10 @@ class MagnetismPathfinder:
     Stepping onto any cell the line already uses (crossing it, touching it or
     retracing it) costs SELF_TOUCH_PENALTY extra, so the search will take a
     detour of up to that many cells to keep the line from meeting itself.
+    Magnetism only ever pulls a line toward other lines' track, never its
+    own: its earlier track costs extra, and the path being searched never
+    runs along the same piece of track twice, so it can't ride shared track
+    twice for a double discount.
 
     Every straight stretch of track between bends is at least
     MIN_SEGMENT_LENGTH grid steps long (see below).
@@ -140,7 +144,8 @@ class MagnetismPathfinder:
         # the path has bent yet), so bends can be priced and short stretches
         # refused.
         start_state = (start_node, None, 0, False)
-        open_set = [(0.0, 0.0, start_state, [Point(start_node[0], start_node[1])])]
+        # paths are kept as tuples of grid points (Point can't be hashed)
+        open_set = [(0.0, 0.0, start_state, (start_node,))]
         visited: Set = set()
 
         base_cost = 1.0
@@ -156,7 +161,7 @@ class MagnetismPathfinder:
 
             if current == target_node:
                 if run >= min_run or not bent:
-                    return path, g
+                    return [Point(x, y) for x, y in path], g
                 continue  # last stretch too short; never run through the target
 
 
@@ -180,6 +185,9 @@ class MagnetismPathfinder:
                               min_run > 1 and (bent or bend > 0))
                 if next_state in visited:
                     continue
+                if next_node in path and any(
+                        {path[j], path[j + 1]} == {current, next_node} for j in range(len(path) - 1)):
+                    continue  # no self-magnetism: never ride a piece of this path's own track again
 
                 diagonal = step[0] != 0 and step[1] != 0
                 segment_key = tuple(sorted((current, next_node)))
@@ -211,7 +219,7 @@ class MagnetismPathfinder:
 
                 new_g = g + step_cost
                 new_f = new_g + self._heuristic(next_node, target_node)
-                new_path = path + [Point(nx, ny)]
+                new_path = path + (next_node,)
                 heapq.heappush(open_set, (new_f, new_g, next_state, new_path))
 
         return None

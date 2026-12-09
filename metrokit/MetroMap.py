@@ -41,14 +41,24 @@ class MetroMap:
     min_segment_length -- the shortest straight stretch of track between two
                   bends (or a station and a bend), in grid steps; 1 allows any.
                   Stations too close to keep to it are joined as if it were 1.
+    avoid_other_stations -- where a line runs past a station it doesn't stop
+                  at, draw it bending around the station's outline and back
+                  (True), or straight underneath it (False). Drawing only: the
+                  route is the same. A line never stops at a station just
+                  because it passes it.
+    station_dots -- draw a dot inside each station in the colour of every
+                  line that stops there (drawing only)
     """
 
     def __init__(self, grid_size: Position = (16, 16), cell_size: int = 60,
-                 magnetism: float = 1.0, min_segment_length: int = 1) -> None:
+                 magnetism: float = 1.0, min_segment_length: int = 1,
+                 avoid_other_stations: bool = True, station_dots: bool = False) -> None:
         self._grid_size: Position = (int(grid_size[0]), int(grid_size[1]))
         self._cell_size = cell_size
         self._magnetism = float(magnetism)
         self._min_segment_length = self._check_min_segment(min_segment_length)
+        self._avoid_other_stations = bool(avoid_other_stations)
+        self._station_dots = bool(station_dots)
         self._stations: dict[str, Position] = {}
         self._lines: dict[str, dict] = {}  # name -> {"stations": [...], "color": str | None}
         # lines exactly as generate() built them, drawn until the first edit
@@ -77,6 +87,14 @@ class MetroMap:
         self._cell_size = value  # drawing only: routing is unchanged
 
     @property
+    def station_dots(self) -> bool:
+        return self._station_dots
+
+    @station_dots.setter
+    def station_dots(self, value: bool) -> None:
+        self._station_dots = bool(value)  # drawing only: routing is unchanged
+
+    @property
     def magnetism(self) -> float:
         return self._magnetism
 
@@ -93,6 +111,14 @@ class MetroMap:
     def min_segment_length(self, value: int) -> None:
         self._min_segment_length = self._check_min_segment(value)
         self._edited()
+
+    @property
+    def avoid_other_stations(self) -> bool:
+        return self._avoid_other_stations
+
+    @avoid_other_stations.setter
+    def avoid_other_stations(self, value: bool) -> None:
+        self._avoid_other_stations = bool(value)  # drawing only: routing is unchanged
 
     # ---------- stations ----------
 
@@ -224,7 +250,9 @@ class MetroMap:
         )
 
     def renderer(self) -> Renderer:
-        return Renderer(GRID_SIZE=self._grid_size, CELL_SIZE=self._cell_size)
+        return Renderer(GRID_SIZE=self._grid_size, CELL_SIZE=self._cell_size,
+                        station_dots=self._station_dots,
+                        avoid_other_stations=self._avoid_other_stations)
 
     def to_svg(self) -> str:
         """The map as an SVG document."""
@@ -246,6 +274,8 @@ class MetroMap:
             "cell_size": self._cell_size,
             "magnetism": self._magnetism,
             "min_segment_length": self._min_segment_length,
+            "avoid_other_stations": self._avoid_other_stations,
+            "station_dots": self._station_dots,
             "stations": {name: list(pos) for name, pos in self._stations.items()},
             "lines": [{"name": name, "stations": list(spec["stations"]), "color": spec["color"]}
                       for name, spec in self._lines.items()],
@@ -255,7 +285,9 @@ class MetroMap:
     def from_dict(cls, data: dict) -> "MetroMap":
         m = cls(grid_size=tuple(data["grid_size"]), cell_size=data.get("cell_size", 60),
                 magnetism=data.get("magnetism", 1.0),
-                min_segment_length=data.get("min_segment_length", 1))
+                min_segment_length=data.get("min_segment_length", 1),
+                avoid_other_stations=data.get("avoid_other_stations", True),
+                station_dots=data.get("station_dots", False))
         for name, pos in data["stations"].items():
             m.add_station(name, tuple(pos))
         for line in data["lines"]:
@@ -278,7 +310,8 @@ class MetroMap:
     @classmethod
     def generate(cls, stations: Union[dict[str, Position], Iterable[Position]], line_count: int,
                  grid_size: Position = (16, 16), cell_size: int = 60, magnetism: float = 1.0,
-                 seed: Optional[int] = None, min_segment_length: int = 1) -> "MetroMap":
+                 seed: Optional[int] = None, min_segment_length: int = 1,
+                 avoid_other_stations: bool = True, station_dots: bool = False) -> "MetroMap":
         """Let MetroKit design the lines: group the stations into line_count
         lines (k-means), chain each group, connect the lines into one network
         and route everything.
@@ -291,7 +324,8 @@ class MetroMap:
         if not isinstance(stations, dict):
             stations = {f"S{i + 1}": tuple(pos) for i, pos in enumerate(stations)}
         m = cls(grid_size=grid_size, cell_size=cell_size, magnetism=magnetism,
-                min_segment_length=min_segment_length)
+                min_segment_length=min_segment_length,
+                avoid_other_stations=avoid_other_stations, station_dots=station_dots)
         for name, pos in stations.items():
             m.add_station(name, pos)
 

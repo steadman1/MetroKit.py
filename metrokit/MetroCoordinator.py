@@ -269,26 +269,7 @@ class MetroCoordinator:
         # Connect lines together (direct + indirect), ignoring already-connected stations.
         self._connect_subgraphs(magnetism)
 
-        # A line that runs through a station stops there.
-        self._adopt_passed_stations()
-
         return
-
-    def _adopt_passed_stations(self):
-        """Add to each line every station its track passes through but that
-        it doesn't yet serve, so it visits that station instead of running
-        past it."""
-        by_location = {(int(st.location.x), int(st.location.y)): st for st in self.stations}
-        for line in self.lines:
-            served = {id(st) for st in line.stations}
-            for seg in line.segments:
-                for edge in seg.edges:
-                    for key in edge.rasterize_unit_segments():
-                        for cell in key:
-                            st = by_location.get(cell)
-                            if st is not None and id(st) not in served:
-                                line.stations.append(st)
-                                served.add(id(st))
 
     def _connect_subgraphs(self, magnetism: float):
         """Ensure all lines are connected into a single graph.
@@ -349,8 +330,13 @@ class MetroCoordinator:
             best_connected = None
             best_total = float('inf')
 
+            # in station order, not set order: a set of stations is ordered by
+            # memory address, so ties would otherwise break differently from
+            # run to run and a seeded map wouldn't repeat
+            rank = {id(v): n for n, v in enumerate(self.stations)}
+            connected_in_order = sorted(connected, key=lambda v: rank.get(id(v), len(rank)))
             for st in line.stations:
-                for other_st in connected:
+                for other_st in connected_in_order:
                     cost = self._edge_cost(st.location, other_st.location)
                     if cost < best_total:
                         best_total = cost
