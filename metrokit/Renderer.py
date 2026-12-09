@@ -24,17 +24,20 @@ COLORS = [
 
 STROKE = 5.0
 TURN_RADIUS = 12.0        # radius of a turn on the centre lane (px); 0 = sharp corners
-OFFSET_STEP_FACTOR = 1.0  # spacing between side-by-side lanes, as a multiple of STROKE (1.0 = touching)
+OFFSET_STEP_FACTOR = 1.0  # spacing between side-by-side lanes, as a multiple of STROKE (1.0 = touching; never less, or lines would overlap)
 STATION_R = 6.0           # every station (circle or capsule) is 2 * STATION_R wide
 STATION_STROKE_W = 3.0
 MAX_ORDER_SWEEPS = 8      # passes of the lane-order search
 PILL_SNAP = 0.5           # lanes running along a capsule this far out of line (in lane widths) still get a 1 x n capsule
-TURN_SLACK = STATION_R - STROKE / 2.0  # how far a line turning or ending along a capsule may sit off its centre (px): still fully hidden
+TURN_SLACK = max(0.0, STATION_R - STROKE / 2.0)  # how far a line turning or ending along a capsule may sit off its centre (px): still fully hidden
 
 # Route dots: inside each station, a dot in the colour of every line that
 # stops there, on that line's lane where there is room.
 STATION_DOTS = False
 STATION_DOT_R = 2.5       # never more than fits inside the station's outline
+# A box-shaped station's dots are this many times bigger, and its outline
+# grows with them, keeping the same space round a dot as in a circle or capsule.
+STATION_BOX_DOT_SCALE = 1.5
 STATION_DOT_GAP = 1.5     # px between neighbouring dots; a station grows to make room
 # With OFFSET_STEP_FACTOR above 1, side-by-side lines leave gaps. Each line is
 # then drawn over a casing of this colour (the paper's) that reaches one gap
@@ -52,8 +55,19 @@ AVOID_OTHER_STATIONS = True
 SKIRT_GAP = 0.0
 SKIRT_TURN_RADIUS = 4.0
 
-LANE_STEP = STROKE * OFFSET_STEP_FACTOR
+LANE_STEP = STROKE * max(1.0, OFFSET_STEP_FACTOR)
 EPS = 1e-6
+# Square corners keep their point; a sharper one (a line doubling back under
+# its station) is cut off flat, or its point would stick out past the station.
+LINE_MITER_LIMIT = 1.5
+
+
+def _derive() -> None:
+    """Work out the sizes that follow from the constants above. Called for
+    every drawing, so changing a constant after import takes full effect."""
+    global LANE_STEP, TURN_SLACK
+    LANE_STEP = STROKE * max(1.0, OFFSET_STEP_FACTOR)
+    TURN_SLACK = max(0.0, STATION_R - STROKE / 2.0)
 
 
 SQRT_HALF = math.sqrt(0.5)
@@ -1013,6 +1027,98 @@ class Renderer:
         return [(colour, (a * e1[0] + b * e2[0], a * e1[1] + b * e2[1]), dot_r)
                 for (colour, _), (a, b) in zip(points, ab)]
 
+    def _box_dots(self, key: tuple, shape: dict, entries: list[tuple]):
+        """Where to draw the route dots inside a box-shaped station.
+
+        entries = [(colour, pixel point of that line at the station, its runs
+        there)]. The box's lanes cross in a grid, corners included, and every
+        dot takes one crossing, so the dots form a square or rectangle like
+        the box itself. A line that turns here has one crossing: where its
+        two lanes meet. A line with one lane (it ends here, or runs straight
+        through) can sit anywhere along it, and takes the free crossing
+        nearest the side it leaves by. Lanes closer than a dot and
+        STATION_DOT_GAP are spread apart, and the outline stretched to hold
+        them. The dots are STATION_BOX_DOT_SCALE times the usual size, and
+        the outline's radius grows by as much as theirs, so a dot in a corner
+        has the same space round it as the dot of a circle or capsule
+        (`shape` is changed in place). Returns [(colour, centre, radius)],
+        or None if the dots can't each have a crossing."""
+        e1, e2 = shape["e1"], shape["e2"]
+        frame = next((f for f in self.FRAMES.values() if f[0] == e1), None)
+        usual = min(STATION_DOT_R, max(0.0, shape["r"] - STATION_STROKE_W / 2.0))
+        dot_r = usual * max(1.0, STATION_BOX_DOT_SCALE)
+        if frame is None or dot_r <= EPS or not entries:
+            return None
+        lows = (shape["a0"], shape["b0"])
+        highs = (shape["a1"], shape["b1"])
+        lines = []  # per line: its coordinates, and which of them its lanes fix
+        for _, pt, runs in entries:
+            at = [min(max(_dot(pt, e), lo), hi) for e, lo, hi in zip((e1, e2), lows, highs)]
+            fixed = [any(r.orient == o for r in runs) for o in frame[2:4]]
+            leaving = [sum(_dot(d, e) for d in self._exits(key, runs)) for e in (e1, e2)]
+            lines.append((at, fixed, leaving))
+        grid = []  # the lane positions along each axis
+        for ax in (0, 1):
+            values = sorted([lows[ax], highs[ax]] + [at[ax] for at, fixed, _ in lines if fixed[ax]])
+            grid.append([v for j, v in enumerate(values) if j == 0 or v - values[j - 1] > 1e-6])
+
+        def slot(ax: int, value: float) -> int:
+            return min(range(len(grid[ax])), key=lambda j: abs(grid[ax][j] - value))
+
+        def choices(ax: int, at: list, fixed: list, leaving: list) -> list[tuple]:
+            # (how far from where the line would rather sit, lane index)
+            if fixed[ax]:
+                return [(0.0, slot(ax, at[ax]))]
+            n = len(grid[ax])
+            span = max(grid[ax][-1] - grid[ax][0], EPS)
+            if leaving[ax] > EPS:
+                return [(float(n - 1 - j), j) for j in range(n)]
+            if leaving[ax] < -EPS:
+                return [(float(j), j) for j in range(n)]
+            return [(abs(grid[ax][j] - at[ax]) / span, j) for j in range(n)]
+
+        options = []
+        for at, fixed, leaving in lines:
+            options.append(sorted((ca + cb, ja, jb) for ca, ja in choices(0, at, fixed, leaving)
+                                  for cb, jb in choices(1, at, fixed, leaving)))
+        order = sorted(range(len(lines)), key=lambda k: len(options[k]))
+        best = [float("inf"), None]
+        budget = [20000]
+
+        def place(depth: int, cost: float, taken: dict) -> None:
+            if cost >= best[0] or budget[0] <= 0:
+                return
+            if depth == len(order):
+                best[0], best[1] = cost, dict(taken)
+                return
+            k = order[depth]
+            for extra, ja, jb in options[k]:
+                if (ja, jb) in taken.values():
+                    continue
+                budget[0] -= 1
+                taken[k] = (ja, jb)
+                place(depth + 1, cost + extra, taken)
+                del taken[k]
+
+        place(0, 0.0, {})
+        if best[1] is None:
+            return None
+
+        pitch = 2 * dot_r + STATION_DOT_GAP
+        for ax, (lo_key, hi_key) in enumerate((("a0", "a1"), ("b0", "b1"))):
+            values = grid[ax]
+            if any(b - a < pitch - EPS for a, b in zip(values, values[1:])):
+                middle = (values[0] + values[-1]) / 2.0
+                grid[ax] = [middle + pitch * (j - (len(values) - 1) / 2.0) for j in range(len(values))]
+                shape[lo_key] = min(shape[lo_key], grid[ax][0])
+                shape[hi_key] = max(shape[hi_key], grid[ax][-1])
+        shape["r"] += dot_r - usual
+        out = []
+        for k, (colour, _, _) in enumerate(entries):
+            a, b = grid[0][best[1][k][0]], grid[1][best[1][k][1]]
+            out.append((colour, (a * e1[0] + b * e2[0], a * e1[1] + b * e2[1]), dot_r))
+        return out
+
     @staticmethod
     def _corners(shape: dict) -> list[tuple]:
         """The four corner centres of a station outline (before rounding)."""
@@ -1275,6 +1381,7 @@ class Renderer:
 
     def build_drawing(self, lines: list[Line], filename="graph.svg") -> svgwrite.Drawing:
         """Lay out and draw the map; returns the svgwrite drawing, unsaved."""
+        _derive()
         width = self.GRID_SIZE[0] * self.cell_px + 2 * self.PADDING
         height = self.GRID_SIZE[1] * self.cell_px + 2 * self.PADDING
 
@@ -1362,12 +1469,18 @@ class Renderer:
                     p = (sum(q[0] for q in moves) / len(moves), sum(q[1] for q in moves) / len(moves))
                 else:
                     p = here[li][0]
-                points.append((self._line_color(lines[li], li), p))
-            if len(points) > 1 and shape["a1"] - shape["a0"] <= EPS and shape["b1"] - shape["b0"] <= EPS:
+                points.append((self._line_color(lines[li], li), p, here[li][1]))
+            wide, tall = shape["a1"] - shape["a0"] > EPS, shape["b1"] - shape["b0"] > EPS
+            placed = None
+            if len(points) > 1 and not wide and not tall:
                 # lines sharing a round station: one dot, split diagonally
-                station_dots[key] = ("split", [colour for colour, _ in points])
-            else:
-                station_dots[key] = self._station_dots(shape, points)
+                placed = ("split", [colour for colour, _, _ in points])
+            elif wide and tall:
+                # a box: dots on the grid its lanes make, corners first
+                placed = self._box_dots(key, shape, points)
+            if placed is None:
+                placed = self._station_dots(shape, [(colour, p) for colour, p, _ in points])
+            station_dots[key] = placed
 
         avoid = AVOID_OTHER_STATIONS if self.avoid_other_stations is None else self.avoid_other_stations
         skirts, tighter = (self._skirts(lines, line_verts, line_runs, line_leg_run, line_px, shapes, at_station)
@@ -1422,9 +1535,9 @@ class Renderer:
                 # just meets the lines beside this one, and keeps this line's
                 # gap where it crosses others
                 dwg.add(dwg.path(d=d_str, fill="none", stroke=GAP_COLOR,
-                                 stroke_width=2 * LANE_STEP - STROKE))
+                                 stroke_width=2 * LANE_STEP - STROKE, stroke_miterlimit=LINE_MITER_LIMIT))
             dwg.add(dwg.path(d=d_str, fill="none", stroke=self._line_color(lines[i], i),
-                             stroke_width=STROKE))
+                             stroke_width=STROKE, stroke_miterlimit=LINE_MITER_LIMIT))
 
         # stations on top, one shape per location
         for key in station_groups:
